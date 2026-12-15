@@ -536,6 +536,34 @@ fn generate_fixtures() {
         .finish();
     write_fixture("unprovable_output", &unprovable);
 
+    // --- value-0 outputs must be commitment-checked, not skipped ---
+    // honest_zero_value_output: a genuine 0-value output beside a real payment — must still validate (no false reject).
+    let zero_ok = make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[
+            (Some(our_ext_ovk.clone()), bridge_addr, 90_000),
+            (Some(our_ext_ovk.clone()), bridge_addr, 0),
+        ],
+    );
+    write_fixture("honest_zero_value_output", &zero_ok);
+
+    // hidden_zero_value_output: same shape with all output rseeds stripped, so the 0-value output trips the value-0 commitment check and is refused ("hidden output").
+    let zero_base = make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[
+            (Some(our_ext_ovk.clone()), bridge_addr, 90_000),
+            (Some(our_ext_ovk.clone()), bridge_addr, 0),
+        ],
+    );
+    let zero_hidden = Redactor::new(zero_base)
+        .redact_orchard_with(|mut o| o.redact_actions(|mut a| a.clear_output_rseed()))
+        .finish();
+    write_fixture("hidden_zero_value_output", &zero_hidden);
+
     // --- Transparent fixtures (pool coverage for the global attribution fix) ---
     let (_bridge_pk, bridge_taddr) = transparent_addr0(BRIDGE_SEED);
 
@@ -615,4 +643,14 @@ fn generate_fixtures() {
         90_000,
     );
     write_fixture("turnstile_migration", &turnstile);
+
+    // sapling_sweep: a 1-recipient Sapling payment (builder pads to a value-0 dummy output) — must still validate.
+    // Appended last so the shared RNG order of every fixture above is unchanged.
+    let sapling_sweep = make_sapling_pczt(
+        &mut rng,
+        &our_s,
+        100_000,
+        &[(our_s.to_ovk(zip32::Scope::External), bridge_s_addr, 90_000)],
+    );
+    write_fixture("sapling_sweep", &sapling_sweep);
 }

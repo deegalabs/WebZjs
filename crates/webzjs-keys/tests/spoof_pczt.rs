@@ -47,7 +47,7 @@
 
 use std::str::FromStr;
 use webzjs_common::{Network, PcztSummary};
-use webzjs_keys::{pczt_describe_inner, pczt_validate_inner};
+use webzjs_keys::{pczt_describe_inner, pczt_sign_inner, pczt_validate_inner};
 use zcash_keys::address::UnifiedAddress;
 use zcash_keys::encoding::AddressCodec;
 use zcash_transparent::address::TransparentAddress;
@@ -293,6 +293,159 @@ fn unprovable_output_is_refused() {
         "refusing is the safe failure mode when the Snap cannot attest to an output"
     );
     verdict("an output the Snap cannot PROVE is REJECTED (never shown as if attested)");
+}
+
+/// A genuine 0-value output must not be false-rejected.
+#[test]
+fn honest_zero_value_output_is_accepted() {
+    case(
+        "honest_zero_value_output_is_accepted",
+        "a well-formed PCZT that carries a genuine 0-value output beside a real payment",
+    );
+    let ufvk = our_ufvk();
+    let result = pczt_validate_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("honest_zero_value_output"),
+        &ufvk,
+    );
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "verifying value-0 outputs must not false-reject genuine zero-value/padding outputs"
+    );
+    verdict("a genuine zero-value output is ACCEPTED (no false reject)");
+}
+
+/// The "hidden output": a value-0 output whose signed commitment is for a nonzero note is now refused.
+#[test]
+fn hidden_zero_value_output_is_refused() {
+    case(
+        "hidden_zero_value_output_is_refused",
+        "a 0-value output whose signed note commitment cannot be reproduced (the hidden-output trick)",
+    );
+    let ufvk = our_ufvk();
+    let result = pczt_validate_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("hidden_zero_value_output"),
+        &ufvk,
+    );
+    narrate_validate(&result);
+    let err = result.expect_err("a value-0 output that fails its commitment check must be refused");
+    assert!(
+        err.to_string().contains("hidden output"),
+        "must be refused specifically via the value-0 commitment check, got: {err}"
+    );
+    verdict("a value-0 output is no longer skipped — it is commitment-checked and REFUSED");
+}
+
+/// Minimal executor: `pczt_sign_inner` is `async` but never `.await`s, so one poll completes it (the `Pending` arm panics if that ever changes).
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    const VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |_| RawWaker::new(std::ptr::null(), &VTABLE),
+        |_| {},
+        |_| {},
+        |_| {},
+    );
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => {
+            panic!("pczt_sign_inner unexpectedly awaited; this poller does not drive I/O")
+        }
+    }
+}
+
+fn our_usk() -> zcash_keys::keys::UnifiedSpendingKey {
+    zcash_keys::keys::UnifiedSpendingKey::from_seed(
+        &Network::TestNetwork,
+        TEST_SEED,
+        zip32::AccountId::try_from(0).unwrap(),
+    )
+    .expect("derive USK from TEST_SEED")
+}
+
+fn our_seed_fp() -> zip32::fingerprint::SeedFingerprint {
+    zip32::fingerprint::SeedFingerprint::from_seed(TEST_SEED).expect("seed fingerprint")
+}
+
+/// `pczt_sign` is gated on the validator, so a caller skipping `pczt_validate` still can't sign a hidden output.
+#[test]
+fn sign_refuses_a_pczt_that_fails_validation() {
+    case(
+        "sign_refuses_a_pczt_that_fails_validation",
+        "the signer is called directly (no prior pczt_validate) on a hidden-output PCZT",
+    );
+    let result = block_on(pczt_sign_inner(
+        Network::TestNetwork,
+        load_pczt("hidden_zero_value_output"),
+        our_usk(),
+        our_seed_fp(),
+    ));
+    let err = result.expect_err("pczt_sign must refuse a PCZT that fails validation");
+    line(&format!("sign → REJECTED: {err}"));
+    assert!(
+        err.to_string().contains("hidden output"),
+        "sign must refuse via the trusted validator, got: {err}"
+    );
+    verdict("signing is structurally gated on validation — it cannot sign a hidden output");
+}
+
+/// The validation gate must not break honest signing.
+#[test]
+fn sign_accepts_an_honest_pczt() {
+    case(
+        "sign_accepts_an_honest_pczt",
+        "the signer is called on a well-formed honest PCZT",
+    );
+    block_on(pczt_sign_inner(
+        Network::TestNetwork,
+        load_pczt("honest_bridge_deposit"),
+        our_usk(),
+        our_seed_fp(),
+    ))
+    .expect("the validation gate must not reject an honest PCZT");
+    verdict("an honest PCZT still signs — the gate adds no false reject");
+}
+
+/// Sapling coverage: a 1-recipient payment is padded to a genuine value-0 dummy output, which must not be false-rejected.
+#[test]
+fn honest_sapling_sweep_is_accepted() {
+    case(
+        "honest_sapling_sweep_is_accepted",
+        "a 1-recipient Sapling payment (builder-padded to a value-0 dummy output)",
+    );
+    let ufvk = our_ufvk();
+    let result = pczt_validate_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("sapling_sweep"),
+        &ufvk,
+    );
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "a genuine Sapling value-0 padding output must not be false-rejected"
+    );
+    verdict("a builder-padded Sapling value-0 output is ACCEPTED (no false reject)");
+}
+
+/// The sign gate must not break Sapling signing (also exercises the PGK-attach path).
+#[test]
+fn sign_accepts_a_sapling_pczt() {
+    case(
+        "sign_accepts_a_sapling_pczt",
+        "the signer is called on an honest Sapling PCZT (gate + PGK-attach path)",
+    );
+    block_on(pczt_sign_inner(
+        Network::TestNetwork,
+        load_pczt("sapling_change"),
+        our_usk(),
+        our_seed_fp(),
+    ))
+    .expect("the validation gate must not reject an honest Sapling PCZT");
+    verdict("an honest Sapling PCZT still signs — the gate + PGK path is intact");
 }
 
 /// The bridge's Orchard address, encoded as `pczt_describe_inner` encodes a

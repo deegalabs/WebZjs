@@ -43,6 +43,13 @@ pub async fn pczt_sign_inner(
     usk: zcash_keys::keys::UnifiedSpendingKey,
     seed_fp: zip32::fingerprint::SeedFingerprint,
 ) -> Result<pczt::Pczt, Error> {
+    // Sign only what the validator cleared: re-run pczt_validate under this key and refuse on failure, so signing can't diverge from the verified display.
+    crate::pczt_describe::pczt_validate_inner(
+        network,
+        pczt.clone(),
+        &usk.to_unified_full_viewing_key(),
+    )?;
+
     // Find all the spends matching our seed.
     #[derive(Debug)]
     enum KeyRef {

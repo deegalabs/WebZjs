@@ -101,6 +101,8 @@ struct Analysis {
     /// A declared value disagreed with its value commitment (`cv` / `cv_net`),
     /// i.e. the cleartext numbers were tampered relative to what is signed.
     cv_mismatch: bool,
+    /// A value-0 output failed its note-commitment check (the "hidden output" trick).
+    output_commitment_mismatch: bool,
     /// ZIP-317 logical action count, for the conventional-fee floor.
     logical_actions: u64,
 }
@@ -155,6 +157,13 @@ pub fn pczt_validate_inner(
     if a.cv_mismatch {
         return Err(Error::PcztValidate(
             "a declared value does not match its value commitment".into(),
+        ));
+    }
+    if a.output_commitment_mismatch {
+        return Err(Error::PcztValidate(
+            "an output's note commitment does not match its declared value; refusing to sign a \
+             transaction with a hidden output"
+                .into(),
         ));
     }
     if let Some(unprovable) = a.summary.outputs.iter().find(|o| !o.verified) {
@@ -278,6 +287,7 @@ fn analyze_orchard_like_bundle(
     foreign_input: &mut bool,
     value_missing: &mut bool,
     cv_mismatch: &mut bool,
+    output_commitment_mismatch: &mut bool,
 ) -> u64 {
     // ZIP-317 logical actions, excluding fully-dummy padding the builder inserts
     // (both spend and output value 0). Such padding is invisible in the display
@@ -298,20 +308,21 @@ fn analyze_orchard_like_bundle(
         let output = action.output();
 
         // --- spend side ---
+        // Attribute every spend by nullifier incl. value 0 (never by the declared value) — a hidden value-0 spend is refused.
+        let is_ours = orchard_spend_is_ours(spend, ofvk);
         match spend.value().map(|v| v.inner()) {
-            // Dummy padding spend; contributes nothing.
-            Some(0) => {}
-            Some(v) => {
-                if orchard_spend_is_ours(spend, ofvk) {
-                    *total_in += v;
-                } else {
+            // Redacted value: cannot balance; refuse (and flag foreign if not ours).
+            None => {
+                *value_missing = true;
+                if !is_ours {
                     *foreign_input = true;
                 }
             }
-            // Real spend with a redacted value: cannot balance or attribute.
-            None => {
-                *value_missing = true;
-                if !orchard_spend_is_ours(spend, ofvk) {
+            // Dummy adds 0, a real spend of ours adds its value, an unattributable one is refused.
+            Some(v) => {
+                if is_ours {
+                    *total_in = total_in.saturating_add(v);
+                } else {
                     *foreign_input = true;
                 }
             }
@@ -325,15 +336,17 @@ fn analyze_orchard_like_bundle(
         }
 
         // --- output side ---
+        // Bind every output to its signed cmx regardless of declared value — a hidden value-0 output (real cmx) is refused.
         match output.value().map(|v| v.inner()) {
-            // Dummy padding output; not shown.
-            Some(0) => {}
-            // Redacted value: trip `value_missing` (so `pczt_validate` rejects) but
-            // do NOT push a 0-ZEC entry into the display — that would render as a
-            // misleading "0.00000000 ZEC" output before the reject
-            // (SECURITY_REPORT.md Finding 4).
+            // Redacted value: refuse (don't push a misleading 0-ZEC row).
             None => {
                 *value_missing = true;
+            }
+            Some(0) => {
+                // Genuine padding verifies; a tampered value-0 output is refused. Not shown either way.
+                if output.verify_note_commitment(spend).is_err() {
+                    *output_commitment_mismatch = true;
+                }
             }
             Some(value) => {
                 // Bind the displayed (recipient, value) to the signed cmx.
@@ -348,7 +361,7 @@ fn analyze_orchard_like_bundle(
                     .and_then(|a| ofvk.and_then(|k| k.scope_for_address(a)));
                 let is_change = scope == Some(Scope::Internal);
                 let is_ours = scope.is_some();
-                *total_out += value;
+                *total_out = total_out.saturating_add(value);
                 outputs.push(PcztOutputSummary {
                     pool: pool.into(),
                     recipient,
@@ -421,7 +434,10 @@ fn detect_migration(outputs: &[PcztOutputSummary]) -> Option<MigrationSummary> {
     if ironwood.is_empty() {
         return None;
     }
-    let amount = ironwood.iter().map(|o| o.value).sum();
+    let amount = ironwood
+        .iter()
+        .map(|o| o.value)
+        .fold(0u64, u64::saturating_add);
     // Self-migration iff every Ironwood output pays one of our own addresses.
     let to_self = ironwood.iter().all(|o| o.is_ours);
     // Clean Path A: the whole balance into a single Ironwood note, with any other
@@ -456,6 +472,7 @@ fn analyze(
     let mut foreign_input = false;
     let mut value_missing = false;
     let mut cv_mismatch = false;
+    let mut output_commitment_mismatch = false;
     let mut n_orchard_actions: u64 = 0;
     let mut n_ironwood_actions: u64 = 0;
     let mut n_sapling_actions: u64 = 0;
@@ -479,6 +496,7 @@ fn analyze(
                 &mut foreign_input,
                 &mut value_missing,
                 &mut cv_mismatch,
+                &mut output_commitment_mismatch,
             );
             Ok(())
         })
@@ -507,6 +525,7 @@ fn analyze(
                 &mut foreign_input,
                 &mut value_missing,
                 &mut cv_mismatch,
+                &mut output_commitment_mismatch,
             );
             Ok(())
         })
@@ -520,18 +539,20 @@ fn analyze(
                 if let Err(sapling::pczt::VerifyError::InvalidValueCommitment) = spend.verify_cv() {
                     cv_mismatch = true;
                 }
+                // Attribute every Sapling spend by nullifier incl. value 0 (Sapling pads outputs, not spends, so a value-0 spend isn't padding).
+                let is_ours =
+                    sfvk.map(|fvk| spend.verify_nullifier(Some(fvk)).is_ok()) == Some(true);
                 match spend.value().map(|v| v.inner()) {
-                    Some(0) => {}
-                    Some(v) => {
-                        if sfvk.map(|fvk| spend.verify_nullifier(Some(fvk)).is_ok()) == Some(true) {
-                            total_in += v;
-                        } else {
-                            foreign_input = true;
-                        }
-                    }
                     None => {
                         value_missing = true;
                         foreign_input = true;
+                    }
+                    Some(v) => {
+                        if is_ours {
+                            total_in = total_in.saturating_add(v);
+                        } else {
+                            foreign_input = true;
+                        }
                     }
                 }
             }
@@ -542,11 +563,16 @@ fn analyze(
                     cv_mismatch = true;
                 }
                 match output.value().map(|v| v.inner()) {
-                    Some(0) => {}
                     // Redacted value: reject via `value_missing`, don't display a
                     // 0-ZEC entry (SECURITY_REPORT.md Finding 4).
                     None => {
                         value_missing = true;
+                    }
+                    Some(0) => {
+                        // Genuine padding verifies; a hidden value-0 output (real cmu) is refused. Not shown either way.
+                        if output.verify_note_commitment().is_err() {
+                            output_commitment_mismatch = true;
+                        }
                     }
                     Some(value) => {
                         let verified = output.verify_note_commitment().is_ok();
@@ -566,7 +592,7 @@ fn analyze(
                                 })
                             })
                             .unwrap_or(false);
-                        total_out += value;
+                        total_out = total_out.saturating_add(value);
                         outputs.push(PcztOutputSummary {
                             pool: pool::SAPLING.into(),
                             recipient,
@@ -599,7 +625,7 @@ fn analyze(
             // foreign and makes the PCZT unsafe to co-sign.
             for input in bundle.inputs() {
                 let value = u64::from(*input.value());
-                total_in += value;
+                total_in = total_in.saturating_add(value);
                 let ours = TransparentAddress::from_script_from_chain(input.script_pubkey())
                     .map(|addr| {
                         transparent_addr_is_ours(&network, tfvk, &addr, input.bip32_derivation())
@@ -622,7 +648,7 @@ fn analyze(
                         transparent_addr_is_ours(&network, tfvk, &addr, output.bip32_derivation())
                     })
                     .unwrap_or(false);
-                total_out += value;
+                total_out = total_out.saturating_add(value);
                 outputs.push(PcztOutputSummary {
                     pool: pool::TRANSPARENT.into(),
                     recipient,
@@ -664,6 +690,7 @@ fn analyze(
         foreign_input,
         value_missing,
         cv_mismatch,
+        output_commitment_mismatch,
         logical_actions,
     })
 }
