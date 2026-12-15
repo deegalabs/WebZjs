@@ -103,6 +103,9 @@ struct Analysis {
     cv_mismatch: bool,
     /// A value-0 output failed its note-commitment check (the "hidden output" trick).
     output_commitment_mismatch: bool,
+    /// A payment to someone else carries no `user_address`, or one that doesn't pay the
+    /// output's real receiver — no verified recipient to show, so refuse.
+    recipient_unverifiable: bool,
     /// ZIP-317 logical action count, for the conventional-fee floor.
     logical_actions: u64,
 }
@@ -163,6 +166,13 @@ pub fn pczt_validate_inner(
         return Err(Error::PcztValidate(
             "an output's note commitment does not match its declared value; refusing to sign a \
              transaction with a hidden output"
+                .into(),
+        ));
+    }
+    if a.recipient_unverifiable {
+        return Err(Error::PcztValidate(
+            "a payment's recipient address could not be verified against the transaction; \
+             refusing to sign"
                 .into(),
         ));
     }
@@ -241,6 +251,34 @@ pub fn decode_address_receivers(network: &str, address: &str) -> Result<String, 
     ))
 }
 
+// Each output's `user_address` holds the address the user entered. These helpers confirm
+// it pays the output's real (commitment-bound) receiver, so the Snap can show it to compare.
+
+/// True iff `user_address` decodes to an address whose Orchard receiver is `recipient`.
+fn user_address_pays_orchard(
+    network: &Network,
+    user_address: &str,
+    recipient: &orchard::Address,
+) -> bool {
+    matches!(
+        Address::decode(network, user_address),
+        Some(Address::Unified(ua)) if ua.orchard() == Some(recipient)
+    )
+}
+
+/// True iff `user_address` decodes to an address whose Sapling receiver is `recipient`.
+fn user_address_pays_sapling(
+    network: &Network,
+    user_address: &str,
+    recipient: &sapling::PaymentAddress,
+) -> bool {
+    match Address::decode(network, user_address) {
+        Some(Address::Unified(ua)) => ua.sapling() == Some(recipient),
+        Some(Address::Sapling(a)) => *a == *recipient,
+        _ => false,
+    }
+}
+
 /// True iff this Orchard spend is recoverable under `ofvk`.
 ///
 /// Attribution is made **only** via the nullifier bind: [`verify_nullifier`]
@@ -288,6 +326,7 @@ fn analyze_orchard_like_bundle(
     value_missing: &mut bool,
     cv_mismatch: &mut bool,
     output_commitment_mismatch: &mut bool,
+    recipient_unverifiable: &mut bool,
 ) -> u64 {
     // ZIP-317 logical actions, excluding fully-dummy padding the builder inserts
     // (both spend and output value 0). Such padding is invisible in the display
@@ -361,10 +400,28 @@ fn analyze_orchard_like_bundle(
                     .and_then(|a| ofvk.and_then(|k| k.scope_for_address(a)));
                 let is_change = scope == Some(Scope::Internal);
                 let is_ours = scope.is_some();
+                // Surface the address only when verified to pay this output's real receiver;
+                // an exempt (ours) output shows nothing, an unverifiable one is refused.
+                let user_address = if is_ours {
+                    None
+                } else {
+                    let ua = output.user_address().clone();
+                    let ok = match (output.recipient().as_ref(), ua.as_deref()) {
+                        (Some(r), Some(s)) => user_address_pays_orchard(network, s, r),
+                        _ => false,
+                    };
+                    if ok {
+                        ua
+                    } else {
+                        *recipient_unverifiable = true;
+                        None
+                    }
+                };
                 *total_out = total_out.saturating_add(value);
                 outputs.push(PcztOutputSummary {
                     pool: pool.into(),
                     recipient,
+                    user_address,
                     value,
                     memo: None,
                     is_change,
@@ -473,6 +530,7 @@ fn analyze(
     let mut value_missing = false;
     let mut cv_mismatch = false;
     let mut output_commitment_mismatch = false;
+    let mut recipient_unverifiable = false;
     let mut n_orchard_actions: u64 = 0;
     let mut n_ironwood_actions: u64 = 0;
     let mut n_sapling_actions: u64 = 0;
@@ -497,6 +555,7 @@ fn analyze(
                 &mut value_missing,
                 &mut cv_mismatch,
                 &mut output_commitment_mismatch,
+                &mut recipient_unverifiable,
             );
             Ok(())
         })
@@ -526,6 +585,7 @@ fn analyze(
                 &mut value_missing,
                 &mut cv_mismatch,
                 &mut output_commitment_mismatch,
+                &mut recipient_unverifiable,
             );
             Ok(())
         })
@@ -592,10 +652,27 @@ fn analyze(
                                 })
                             })
                             .unwrap_or(false);
+                        // Surface the user's address only for a verified payment to someone else.
+                        let user_address = if is_change {
+                            None
+                        } else {
+                            let ua = output.user_address().clone();
+                            let ok = match (addr.as_ref(), ua.as_deref()) {
+                                (Some(r), Some(s)) => user_address_pays_sapling(&network, s, r),
+                                _ => false,
+                            };
+                            if ok {
+                                ua
+                            } else {
+                                recipient_unverifiable = true;
+                                None
+                            }
+                        };
                         total_out = total_out.saturating_add(value);
                         outputs.push(PcztOutputSummary {
                             pool: pool::SAPLING.into(),
                             recipient,
+                            user_address,
                             value,
                             memo: None,
                             is_change,
@@ -652,6 +729,9 @@ fn analyze(
                 outputs.push(PcztOutputSummary {
                     pool: pool::TRANSPARENT.into(),
                     recipient,
+                    // Transparent recipient is bound to the signed script and shown
+                    // directly; no separate user_address indirection is needed.
+                    user_address: None,
                     value,
                     memo: None,
                     is_change,
@@ -691,6 +771,7 @@ fn analyze(
         value_missing,
         cv_mismatch,
         output_commitment_mismatch,
+        recipient_unverifiable,
         logical_actions,
     })
 }

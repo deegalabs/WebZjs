@@ -448,6 +448,73 @@ fn sign_accepts_a_sapling_pczt() {
     verdict("an honest Sapling PCZT still signs — the gate + PGK path is intact");
 }
 
+/// A payment whose `user_address` is absent cannot be shown as a verified recipient → refuse.
+#[test]
+fn recipient_missing_is_refused() {
+    case(
+        "recipient_missing_is_refused",
+        "an external payment whose user_address field was stripped",
+    );
+    let result = pczt_validate_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("recipient_missing"),
+        &our_ufvk(),
+    );
+    narrate_validate(&result);
+    let err = result.expect_err("a payment with no verifiable recipient must be refused");
+    assert!(
+        err.to_string().contains("recipient"),
+        "must be refused for an unverifiable recipient, got: {err}"
+    );
+    verdict("a payment with no user_address to verify is REFUSED");
+}
+
+/// A payment whose `user_address` names a different address than it actually pays → refuse.
+#[test]
+fn recipient_mismatch_is_refused() {
+    case(
+        "recipient_mismatch_is_refused",
+        "an external output whose user_address does not pay the output's real receiver",
+    );
+    let result = pczt_validate_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("recipient_mismatch"),
+        &our_ufvk(),
+    );
+    narrate_validate(&result);
+    let err = result.expect_err("a user_address that doesn't pay the recipient must be refused");
+    assert!(
+        err.to_string().contains("recipient"),
+        "must be refused for an unverifiable recipient, got: {err}"
+    );
+    verdict("a user_address bound to the wrong receiver is REFUSED");
+}
+
+/// An honest payment surfaces its verified `user_address` on the summary for the dialog.
+#[test]
+fn honest_payment_recipient_is_surfaced() {
+    case(
+        "honest_payment_recipient_is_surfaced",
+        "an honest external payment carries a verified user_address for the Pays line",
+    );
+    let summary = pczt_describe_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("honest_bridge_deposit"),
+        &our_ufvk(),
+    )
+    .expect("describe an honest PCZT");
+    let payment = summary
+        .outputs
+        .iter()
+        .find(|o| !o.is_change)
+        .expect("a payment output");
+    assert!(
+        payment.user_address.is_some(),
+        "the payment output must carry a verified user_address to display"
+    );
+    verdict("the verified recipient address is surfaced for the dialog to show");
+}
+
 /// The bridge's Orchard address, encoded as `pczt_describe_inner` encodes a
 /// recovered Orchard/Ironwood recipient (a UA with only an Orchard receiver —
 /// Ironwood reuses the Orchard UA receiver).
@@ -750,4 +817,74 @@ fn sapling_change_is_detected() {
         "a balanced Sapling spend under our key must validate"
     );
     verdict("change (internal scope) is told apart from the external payment; ACCEPTED");
+}
+
+/// A change-only consolidation with its `user_address` stripped must still validate
+/// via the scope (is_ours) exemption — guarding that exemption against regressing.
+#[test]
+fn honest_change_only_is_accepted() {
+    case(
+        "honest_change_only_is_accepted",
+        "a consolidation with a single change output and no user_address",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("honest_change_only");
+    line("fixture: honest_change_only.pczt (spend 100k → internal change 90k, fee 10k, no user_address)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    let change = summary
+        .outputs
+        .iter()
+        .find(|o| o.is_change)
+        .expect("a change output");
+    assert!(
+        change.user_address.is_none(),
+        "an exempted change output must never surface a user_address to display"
+    );
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "change recognised by internal scope needs no user_address and must validate"
+    );
+    verdict("change is exempted by internal scope, not by a present user_address; ACCEPTED");
+}
+
+/// A payment to our own external address (is_ours) is exempt, so `describe` must
+/// suppress its `user_address` rather than surface it, and it must still validate.
+#[test]
+fn external_self_send_suppresses_user_address() {
+    case(
+        "external_self_send_suppresses_user_address",
+        "a payment to our own external address carrying a user_address",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("self_send_external");
+    line("fixture: self_send_external.pczt (spend 100k → our own external addr 90k, fee 10k)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    let out = summary
+        .outputs
+        .iter()
+        .find(|o| o.is_ours && !o.is_change)
+        .expect("an external self-send output");
+    assert!(
+        out.user_address.is_none(),
+        "an exempt (is_ours) output must never surface a possibly-unverified user_address"
+    );
+    assert!(
+        out.verified,
+        "the self-send output is bound to the signed cmx"
+    );
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "an external self-send under our own key must validate"
+    );
+    verdict("an is_ours output is exempt and surfaces no unverified address; ACCEPTED");
 }

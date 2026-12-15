@@ -28,6 +28,9 @@ pub struct PcztOutputSummary {
     /// Decoded recipient address, or `None` if it could not be recovered
     /// (e.g. `ovk = None` and no note plaintext carried in the PCZT).
     pub recipient: Option<String>,
+    /// The user-entered address, verified to pay this output's real receiver and shown
+    /// for comparison. `None` for change / our own outputs.
+    pub user_address: Option<String>,
     /// Value in zatoshis.
     pub value: u64,
     /// UTF-8 memo if present and decodable.

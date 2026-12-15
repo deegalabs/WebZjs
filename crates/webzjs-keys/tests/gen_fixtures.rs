@@ -34,6 +34,8 @@ use orchard::Address;
 
 use pczt::roles::creator::Creator;
 use pczt::roles::redactor::Redactor;
+use pczt::roles::updater::Updater;
+use zcash_keys::address::UnifiedAddress;
 
 use rand10::rngs::StdRng;
 use rand10::{Rng, SeedableRng};
@@ -111,6 +113,50 @@ fn make_note(rng: &mut StdRng, fvk: &FullViewingKey, value: u64) -> Note {
 
 /// Build an Orchard-only PCZT spending one note under `spend_fvk` and creating
 /// the given outputs.
+/// Set each output's `user_address` to its recipient as a single-receiver UA, as a real
+/// wallet's `create_pczt_from_proposal` does, so the recipient check passes for fixtures.
+fn set_orchard_like_user_addresses(
+    pczt: pczt::Pczt,
+    meta: &orchard::builder::BundleMetadata,
+    outputs: &[(Option<OutgoingViewingKey>, Address, u64)],
+    ironwood: bool,
+) -> pczt::Pczt {
+    let entries: Vec<(usize, String)> = outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, addr, _))| {
+            Some((
+                meta.output_action_index(i)?,
+                UnifiedAddress::from_receivers(Some(*addr), None, None, None, None)?
+                    .encode(&Network::TestNetwork),
+            ))
+        })
+        .collect();
+    let updater = Updater::new(pczt);
+    let updated = if ironwood {
+        updater.update_ironwood_with(|mut up| {
+            for (action, ua) in &entries {
+                up.update_action_with(*action, |mut a| {
+                    a.set_output_user_address(ua.clone());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    } else {
+        updater.update_orchard_with(|mut up| {
+            for (action, ua) in &entries {
+                up.update_action_with(*action, |mut a| {
+                    a.set_output_user_address(ua.clone());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    };
+    updated.expect("set user_address").finish()
+}
+
 fn make_orchard_pczt(
     rng: &mut StdRng,
     spend_fvk: &FullViewingKey,
@@ -149,7 +195,7 @@ fn make_orchard_pczt(
             .expect("add_output");
     }
 
-    let (bundle, _meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
+    let (bundle, meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
 
     let parts = PcztParts {
         params: Network::TestNetwork,
@@ -162,7 +208,8 @@ fn make_orchard_pczt(
         orchard: Some(bundle),
         ironwood: None,
     };
-    Creator::build_from_parts(parts).expect("build_from_parts (V5 is PCZT-compatible)")
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts (V5 is PCZT-compatible)");
+    set_orchard_like_user_addresses(pczt, &meta, outputs, false)
 }
 
 /// Build an Ironwood-only (NU6.3, v6) PCZT spending one V3 note under `spend_fvk`
@@ -204,7 +251,7 @@ fn make_ironwood_pczt(
             .expect("add_output");
     }
 
-    let (bundle, _meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
+    let (bundle, meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
 
     let parts = PcztParts {
         params: Network::TestNetwork,
@@ -217,7 +264,8 @@ fn make_ironwood_pczt(
         orchard: None,
         ironwood: Some(bundle),
     };
-    Creator::build_from_parts(parts).expect("build_from_parts (ironwood-only V6)")
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts (ironwood-only V6)");
+    set_orchard_like_user_addresses(pczt, &meta, outputs, true)
 }
 
 /// Build a **turnstile** Path-A migration PCZT (NU6.3, v6) — the real migration
@@ -406,6 +454,42 @@ fn make_sapling_note(
     )
 }
 
+/// Sapling analogue of [`set_orchard_like_user_addresses`]: set each output's
+/// `user_address` to its recipient as a Sapling-only UA.
+fn set_sapling_user_addresses(
+    pczt: pczt::Pczt,
+    meta: &sapling::builder::SaplingMetadata,
+    outputs: &[(
+        sapling::keys::OutgoingViewingKey,
+        sapling::PaymentAddress,
+        u64,
+    )],
+) -> pczt::Pczt {
+    let entries: Vec<(usize, String)> = outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, to, _))| {
+            Some((
+                meta.output_index(i)?,
+                UnifiedAddress::from_receivers(None, Some(*to), None, None, None)?
+                    .encode(&Network::TestNetwork),
+            ))
+        })
+        .collect();
+    Updater::new(pczt)
+        .update_sapling_with(|mut up| {
+            for (output, ua) in &entries {
+                up.update_output_with(*output, |mut o| {
+                    o.set_user_address(ua.clone());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+        .expect("set sapling user_address")
+        .finish()
+}
+
 /// Build a Sapling-only PCZT spending one note under `spend_dfvk` and creating the
 /// given outputs. The witness/anchor are synthesized self-consistently (the
 /// Verifier role never checks tree membership), mirroring `make_orchard_pczt`.
@@ -444,7 +528,7 @@ fn make_sapling_pczt(
             .expect("add_output");
     }
 
-    let (bundle, _meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
+    let (bundle, meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
 
     let parts = PcztParts {
         params: Network::TestNetwork,
@@ -457,7 +541,8 @@ fn make_sapling_pczt(
         orchard: None,
         ironwood: None,
     };
-    Creator::build_from_parts(parts).expect("build_from_parts (sapling-only)")
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts (sapling-only)");
+    set_sapling_user_addresses(pczt, &meta, outputs)
 }
 
 fn write_fixture(name: &str, pczt: &pczt::Pczt) {
@@ -653,4 +738,69 @@ fn generate_fixtures() {
         &[(our_s.to_ovk(zip32::Scope::External), bridge_s_addr, 90_000)],
     );
     write_fixture("sapling_sweep", &sapling_sweep);
+
+    // --- recipient verification (user_address) ---
+    // recipient_missing: an external payment whose user_address is stripped. The Snap has no
+    // verified recipient to show for comparison, so it refuses. (Appended last.)
+    let missing_ua = Redactor::new(make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
+    ))
+    .redact_orchard_with(|mut o| o.redact_actions(|mut a| a.clear_output_user_address()))
+    .finish();
+    write_fixture("recipient_missing", &missing_ua);
+
+    // recipient_mismatch: the external output's user_address names a DIFFERENT address than
+    // the one it actually pays (attacker's UA over a payment to the bridge) → refuse.
+    let attacker_ua = UnifiedAddress::from_receivers(Some(attacker_addr), None, None, None, None)
+        .expect("attacker UA")
+        .encode(&Network::TestNetwork);
+    let mismatch = Updater::new(make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
+    ))
+    .update_orchard_with(|mut up| {
+        up.update_action_with(0, |mut a| {
+            a.set_output_user_address(attacker_ua.clone());
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("override user_address")
+    .finish();
+    write_fixture("recipient_mismatch", &mismatch);
+
+    // honest_change_only: only a change output, user_address stripped — must validate
+    // purely via the scope exemption (the output is ours), guarding that exemption.
+    let change_only = Redactor::new(make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[(
+            Some(our.to_ovk(Scope::Internal)),
+            our.address_at(0u32, Scope::Internal),
+            90_000,
+        )],
+    ))
+    .redact_orchard_with(|mut o| o.redact_actions(|mut a| a.clear_output_user_address()))
+    .finish();
+    write_fixture("honest_change_only", &change_only);
+
+    // self_send_external: a payment to our OWN external address (is_ours) that still
+    // carries a user_address, proving describe suppresses it for an exempt output.
+    let self_send = make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[(
+            Some(our.to_ovk(Scope::External)),
+            our.address_at(0u32, Scope::External),
+            90_000,
+        )],
+    );
+    write_fixture("self_send_external", &self_send);
 }

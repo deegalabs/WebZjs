@@ -12,7 +12,6 @@ import {
   pczt_describe,
   pczt_validate,
   pczt_sign,
-  decode_address_receivers,
   Pczt,
 } from '@zcashcommunitygrants/webzjs-keys';
 import { getSeed, getActiveDerivationVersion } from '../utils/getSeed';
@@ -28,6 +27,7 @@ const ZATS_PER_ZEC = 100_000_000n;
 type PcztOutputSummary = {
   pool: string;
   recipient: string | null;
+  user_address: string | null;
   value: number | bigint;
   memo: string | null;
   is_change: boolean;
@@ -75,12 +75,6 @@ function zatsToZec(zats: number | bigint): string {
   const z = BigInt(zats);
   const frac = (z % ZATS_PER_ZEC).toString().padStart(8, '0');
   return `${z / ZATS_PER_ZEC}.${frac}`;
-}
-
-/** Abbreviate a long address for display. */
-function shortAddr(addr: string | null): string {
-  if (!addr) return '(unrecoverable — refused)';
-  return addr.length > 32 ? `${addr.slice(0, 18)}…${addr.slice(-10)}` : addr;
 }
 
 export async function signPczt(
@@ -139,48 +133,26 @@ export async function signPczt(
   // value to an attacker, so the aggregate amount check alone is not enough.
   const multiplePayments = recipientOutputs.length > 1;
 
-  // Verify the claimed recipient against the PCZT: decode the site's address into its
-  // per-pool receivers and confirm every non-change output pays one of them. An
-  // undecodable address leaves this unverifiable — fall back to an eyeball prompt.
-  let claimedReceivers:
-    | { orchard: string | null; sapling: string | null; transparent: string | null }
-    | null = null;
-  try {
-    claimedReceivers = JSON.parse(
-      decode_address_receivers(NETWORK, signDetails.recipient),
-    );
-  } catch {
-    claimedReceivers = null;
-  }
-  const recipientVerifiable = claimedReceivers !== null;
-  const recipientMismatch =
-    recipientVerifiable &&
-    recipientOutputs.some((o) => {
-      const claimed =
-        o.pool === 'orchard'
-          ? claimedReceivers!.orchard
-          : o.pool === 'sapling'
-            ? claimedReceivers!.sapling
-            : o.pool === 'transparent'
-              ? claimedReceivers!.transparent
-              : null;
-      return !claimed || o.recipient !== claimed;
-    });
-
-  // No recipient string-match warning: a full UA never equals our per-pool re-encoding,
-  // so it false-fires on every send. Recipients are shown; extras are caught above.
-
-  const verifiedSection = summary.outputs.flatMap((o) => [
-    <Text>
-      {o.is_change ? 'Change → your wallet' : 'Pays'}:{' '}
-      <Bold>{shortAddr(o.recipient)}</Bold>
-    </Text>,
-    <Text>
-      {`  ${zatsToZec(o.value)} ZEC (${o.pool})${
-        o.verified ? ' ✓ verified' : ' ⚠ UNVERIFIED'
-      }`}
-    </Text>,
-  ]);
+  // Show the full user-entered address (verified in the core to pay the real receiver)
+  // so the user can compare it with who they meant to pay.
+  const verifiedSection = summary.outputs.flatMap((o) => {
+    if (o.is_change) {
+      return [
+        <Text>Change → your wallet</Text>,
+        <Text>{`  ${zatsToZec(o.value)} ZEC (${o.pool})`}</Text>,
+      ];
+    }
+    const addr = o.user_address ?? o.recipient ?? '(unrecoverable — refused)';
+    return [
+      <Text>Pays:</Text>,
+      <Copyable value={addr} />,
+      <Text>
+        {`  ${zatsToZec(o.value)} ZEC (${o.pool})${
+          o.verified ? ' ✓ verified' : ' ⚠ UNVERIFIED'
+        }`}
+      </Text>,
+    ];
+  });
 
   // NU6.3 Path-A migration: when the PCZT moves value into Ironwood, lead with a
   // migration-specific consent view carrying the authoritative (Layer A) amount and
@@ -234,9 +206,11 @@ export async function signPczt(
         Total sent: <Bold>{`${zatsToZec(verifiedOutgoing)} ZEC`}</Bold> · Fee:{' '}
         <Bold>{`${zatsToZec(summary.fee)} ZEC`}</Bold>
       </Text>
+      <Text>
+        Compare each "Pays" address above with the address you intended to pay.
+      </Text>
       <Divider />
       <Heading>Requested by site</Heading>
-      <Text>Recipient: {shortAddr(signDetails.recipient)}</Text>
       <Text>Amount: {`${signDetails.amount} ZEC`}</Text>
       {!amountMatches ? (
         <Text>
@@ -256,19 +230,6 @@ export async function signPczt(
         </Text>
       ) : (
         <Text> </Text>
-      )}
-      {!recipientVerifiable ? (
-        <Text>
-          Confirm the verified recipient(s) above match who you intended to pay.
-        </Text>
-      ) : recipientMismatch ? (
-        <Text>
-          ⚠ <Bold>WARNING: the PCZT pays a different address than the site
-          requested.</Bold> Do not approve unless you recognise the verified
-          recipient(s) above.
-        </Text>
-      ) : (
-        <Text>✓ Recipient matches the address the site requested.</Text>
       )}
       <Divider />
       <Text>Raw PCZT</Text>
