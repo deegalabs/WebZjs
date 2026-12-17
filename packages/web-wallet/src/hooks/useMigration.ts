@@ -327,8 +327,26 @@ export const useMigration = (): IUseMigration => {
       );
 
       setMigrationStatus(MigrationStatus.SENDING);
-      const txid = await state.webWallet.pczt_send(provedPczt);
+      const outcome = (await state.webWallet.pczt_send(provedPczt)) as {
+        status: string;
+        txid: string;
+        reason?: string;
+      };
       await flushDbToStore();
+      const txid = outcome.txid;
+
+      // Sweep is stored and may be on-chain even if broadcast errored: rebroadcast it (idempotent)
+      // rather than treat it as unsent; waitForSweepMined won't commit the switch unless it mines.
+      if (outcome.status === 'broadcast_failed') {
+        console.warn('Migration: sweep broadcast failed, tx may still be on-chain:', outcome.reason);
+        try {
+          await state.webWallet.rebroadcast_transaction(
+            new Uint8Array(Buffer.from(txid, 'hex')),
+          );
+        } catch (e) {
+          console.warn('Migration: rebroadcast attempt failed:', e);
+        }
+      }
 
       // Record the in-flight sweep BEFORE waiting, so a reload can resume it. The
       // switch is NOT committed yet — only after the sweep actually mines.

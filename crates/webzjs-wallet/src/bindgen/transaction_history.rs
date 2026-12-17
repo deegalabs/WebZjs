@@ -312,9 +312,10 @@ pub fn extract_transaction_history(
             let status = match acc.status {
                 Some(TransactionStatus::Mined(_)) => TransactionStatusType::Confirmed,
                 Some(TransactionStatus::NotInMainChain) => {
-                    // Check if expired
+                    // Expired only strictly past expiry_height: a tx is still mineable at
+                    // height == expiry_height, so `<=` would free its notes one block too early.
                     if let (Some(expiry), Some(tip)) = (acc.expiry_height, chain_tip_height) {
-                        if u32::from(expiry) <= tip {
+                        if u32::from(expiry) < tip {
                             TransactionStatusType::Expired
                         } else {
                             TransactionStatusType::Pending

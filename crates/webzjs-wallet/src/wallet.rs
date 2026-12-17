@@ -89,6 +89,28 @@ const SHIELDING_THRESHOLD: Zatoshis = Zatoshis::const_from_u64(100000);
 ///
 /// TODO
 ///
+/// Outcome of a store-and-broadcast. Broadcast can fail after the network accepted the tx, so
+/// the txid is returned either way and the caller rebroadcasts it rather than building a new tx.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PcztSendOutcome {
+    /// The tx was stored and the server accepted the broadcast.
+    Sent { txid: String },
+    /// The tx was stored but the broadcast failed; it may still be on-chain.
+    BroadcastFailed {
+        txid: String,
+        code: i32,
+        reason: String,
+    },
+}
+
+/// When rebroadcasting our own stored tx, a rejection mentioning "already"/"duplicate" means the
+/// network already has (or mined) it — success, not failure. Only valid on rebroadcast, not first send.
+fn tx_already_known(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("already") || r.contains("duplicate")
+}
+
 pub struct Wallet<W, T> {
     /// Internal database used to maintain wallet data (e.g. accounts, transactions, cached blocks)
     pub(crate) db: Arc<RwLock<W>>,
@@ -881,7 +903,7 @@ where
     /// Extracts, stores and broadcasts the transaction in `pczt`, returning its txid as
     /// raw-byte hex (matching the transaction-history encoding) so callers can track when
     /// it is mined — the migration flow waits for ≥1 confirmation before switching.
-    pub async fn pczt_send(&self, pczt: Pczt) -> Result<String, Error> {
+    pub async fn pczt_send(&self, pczt: Pczt) -> Result<PcztSendOutcome, Error> {
         // Verify the wallet is sufficiently synced before sending
         // The network only accepts anchors within the last 100 blocks
         let mut client = self.client.clone();
@@ -951,10 +973,53 @@ where
             ))
         })?;
         drop(db);
+        // Tx is stored and notes marked spent; broadcast can still fail after the network accepts it.
+        // Return the txid either way so the caller rebroadcasts this tx, not a second payment.
         let txid_hex = hex::encode(txid.as_ref());
-        self.send_authorized_transactions(&NonEmpty::new(txid))
-            .await?;
-        Ok(txid_hex)
+        match self
+            .send_authorized_transactions(&NonEmpty::new(txid))
+            .await
+        {
+            Ok(()) => Ok(PcztSendOutcome::Sent { txid: txid_hex }),
+            Err(Error::SendFailed { code, reason }) => Ok(PcztSendOutcome::BroadcastFailed {
+                txid: txid_hex,
+                code,
+                reason,
+            }),
+            Err(Error::Grpc(status)) => Ok(PcztSendOutcome::BroadcastFailed {
+                txid: txid_hex,
+                code: -1,
+                reason: status.to_string(),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Rebroadcast an already-stored transaction by txid. Idempotent: a txid is mined at most
+    /// once, so resending a tx the network already has can never create a second payment.
+    pub async fn rebroadcast_transaction(&self, txid: TxId) -> Result<PcztSendOutcome, Error> {
+        let txid_hex = hex::encode(txid.as_ref());
+        match self
+            .send_authorized_transactions(&NonEmpty::new(txid))
+            .await
+        {
+            Ok(()) => Ok(PcztSendOutcome::Sent { txid: txid_hex }),
+            // The network already knowing this tx is success, not failure.
+            Err(Error::SendFailed { reason, .. }) if tx_already_known(&reason) => {
+                Ok(PcztSendOutcome::Sent { txid: txid_hex })
+            }
+            Err(Error::SendFailed { code, reason }) => Ok(PcztSendOutcome::BroadcastFailed {
+                txid: txid_hex,
+                code,
+                reason,
+            }),
+            Err(Error::Grpc(status)) => Ok(PcztSendOutcome::BroadcastFailed {
+                txid: txid_hex,
+                code: -1,
+                reason: status.to_string(),
+            }),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn pczt_combine(&self, pczts: Vec<Pczt>) -> Result<Pczt, Error> {
@@ -980,4 +1045,45 @@ pub(crate) fn usk_from_seed_str(
         SeedFingerprint::from_seed(seed.expose_secret()).expect("seed fingerprint");
     let usk = UnifiedSpendingKey::from_seed(network, seed.expose_secret(), account_id.try_into()?)?;
     Ok((usk, seed_fingerprint))
+}
+
+#[cfg(test)]
+mod pczt_send_outcome_tests {
+    use super::{tx_already_known, PcztSendOutcome};
+
+    #[test]
+    fn already_known_broadcast_errors_are_treated_as_success() {
+        for r in [
+            "tx already in mempool",
+            "txn-already-known",
+            "Duplicate transaction",
+            "already in block chain",
+        ] {
+            assert!(tx_already_known(r), "should treat as already-known: {r}");
+        }
+        for r in [
+            "temporary failure, please try again",
+            "insufficient fee",
+            "",
+        ] {
+            assert!(!tx_already_known(r), "must NOT treat as already-known: {r}");
+        }
+    }
+
+    #[test]
+    fn outcome_serializes_with_status_tag_and_txid() {
+        let sent = serde_json::to_value(PcztSendOutcome::Sent { txid: "ab".into() }).unwrap();
+        assert_eq!(sent["status"], "sent");
+        assert_eq!(sent["txid"], "ab");
+
+        let failed = serde_json::to_value(PcztSendOutcome::BroadcastFailed {
+            txid: "cd".into(),
+            code: 7,
+            reason: "boom".into(),
+        })
+        .unwrap();
+        assert_eq!(failed["status"], "broadcast_failed");
+        assert_eq!(failed["txid"], "cd");
+        assert_eq!(failed["code"], 7);
+    }
 }
