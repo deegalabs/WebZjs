@@ -888,3 +888,148 @@ fn external_self_send_suppresses_user_address() {
     );
     verdict("an is_ours output is exempt and surfaces no unverified address; ACCEPTED");
 }
+
+/// A commitment-bound output whose `enc_ciphertext` was corrupted must be refused: the dialog
+/// would show it `verified`, yet the recipient could never discover the payment. (Issue D.)
+#[test]
+fn tampered_ciphertext_is_refused() {
+    case(
+        "tampered_ciphertext_is_refused",
+        "an output with a valid note commitment but a corrupted ciphertext the recipient can't decrypt",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("tampered_ciphertext");
+    line(
+        "fixture: tampered_ciphertext.pczt (honest payment, enc_ciphertext flipped after building)",
+    );
+
+    // The commitment still binds the displayed output, so Layer A alone would show it verified.
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe still succeeds");
+    narrate_describe(&summary);
+    assert!(
+        summary.outputs.iter().any(|o| o.verified),
+        "the note commitment is intact, so the output is still commitment-bound"
+    );
+
+    // ...but the ciphertext cannot be recovered, so Layer B refuses to sign.
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a tampered ciphertext must be refused");
+    assert!(
+        format!("{err:?}").contains("ciphertext"),
+        "refusal must cite the unverifiable ciphertext, got: {err:?}"
+    );
+    verdict("a commitment-bound but undiscoverable output is REJECTED (recipient-safety gate)");
+}
+
+/// An honest payment carrying a text memo must surface that memo in the trusted display. (Issue D.)
+#[test]
+fn payment_memo_is_surfaced() {
+    case(
+        "payment_memo_is_surfaced",
+        "a real payment with a memo — the dialog must show the memo, not drop it",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("honest_memo");
+    line("fixture: honest_memo.pczt (pay bridge 90k with memo \"Payment for invoice 42\")");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt, &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    let paid = summary
+        .outputs
+        .iter()
+        .find(|o| o.value == 90_000)
+        .expect("the payment output");
+    assert_eq!(
+        paid.memo.as_deref(),
+        Some("Payment for invoice 42"),
+        "the recovered memo must be surfaced for the dialog"
+    );
+    verdict("the payment memo is RECOVERED and surfaced for the user to see before approving");
+}
+
+/// Exactly what `OvkPolicy::Sender` produces: an external payment (external OVK) plus change with
+/// NO OVK (its out_ciphertext is random). The ciphertext gate must accept both — the payment via
+/// OVK recovery, the change via IVK trial-decryption. Guards against refusing real sends. (Issue D.)
+#[test]
+fn realistic_sender_policy_send_is_accepted() {
+    case(
+        "realistic_sender_policy_send_is_accepted",
+        "a production-shaped send: external payment + change carrying no recoverable OVK",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("realistic_send");
+    line("fixture: realistic_send.pczt (pay bridge 50k w/ external OVK + 40k change w/ NO OVK)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    assert!(
+        summary.outputs.iter().any(|o| o.is_change),
+        "the change output must be present"
+    );
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "change built with no OVK (as Sender produces) must still validate via IVK decryption"
+    );
+    verdict("a real Sender-policy send (change has no OVK) is ACCEPTED via the IVK path");
+}
+
+/// The audit's actual repro: a change output (no OVK, as Sender produces) with a corrupted
+/// enc_ciphertext. cmx verifies, but IVK trial-decryption fails, so the gate refuses — the user's
+/// own change must not be made silently undiscoverable. Proves the IVK path validates, not merely
+/// accepts. (Issue D.)
+#[test]
+fn tampered_change_is_refused() {
+    case(
+        "tampered_change_is_refused",
+        "our own change output with a valid commitment but a corrupted ciphertext we can't decrypt",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("tampered_change");
+    line("fixture: tampered_change.pczt (change w/ no OVK, enc_ciphertext flipped after building)");
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a tampered change ciphertext must be refused");
+    assert!(
+        format!("{err:?}").contains("ciphertext"),
+        "refusal must cite the unverifiable ciphertext, got: {err:?}"
+    );
+    verdict("a tampered own-change output is REJECTED via the IVK path (not silently signed)");
+}
+
+/// A memo with embedded newlines (an attempt to forge extra dialog lines) must be flattened to a
+/// single line before display. (Issue D hardening.)
+#[test]
+fn memo_control_chars_are_sanitized() {
+    case(
+        "memo_control_chars_are_sanitized",
+        "a payment memo embeds newlines to mimic the dialog's own trusted lines",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("spoof_memo");
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt, &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    let paid = summary
+        .outputs
+        .iter()
+        .find(|o| o.value == 90_000)
+        .expect("the payment output");
+    let memo = paid.memo.as_deref().expect("memo present");
+    assert!(
+        !memo.contains('\n') && !memo.contains('\r'),
+        "newlines must be folded so the memo cannot forge dialog lines, got: {memo:?}"
+    );
+    assert!(
+        memo.contains("Pay bridge") && memo.contains("attacker"),
+        "the (now single-line) text is preserved: {memo:?}"
+    );
+    verdict("a newline-laden memo is flattened to one line; no forged dialog rows");
+}

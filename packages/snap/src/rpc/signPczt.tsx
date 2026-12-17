@@ -140,6 +140,7 @@ export async function signPczt(
       return [
         <Text>Change → your wallet</Text>,
         <Text>{`  ${zatsToZec(o.value)} ZEC (${o.pool})`}</Text>,
+        ...(o.memo ? [<Text>{`  Memo: ${o.memo}`}</Text>] : []),
       ];
     }
     const addr = o.user_address ?? o.recipient ?? '(unrecoverable — refused)';
@@ -151,6 +152,7 @@ export async function signPczt(
           o.verified ? ' ✓ verified' : ' ⚠ UNVERIFIED'
         }`}
       </Text>,
+      ...(o.memo ? [<Text>{`  Memo: ${o.memo}`}</Text>] : []),
     ];
   });
 

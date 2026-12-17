@@ -35,6 +35,8 @@ use orchard::Address;
 use pczt::roles::creator::Creator;
 use pczt::roles::redactor::Redactor;
 use pczt::roles::updater::Updater;
+use pczt::roles::verifier::Verifier;
+use std::convert::Infallible;
 use zcash_keys::address::UnifiedAddress;
 
 use rand10::rngs::StdRng;
@@ -545,6 +547,77 @@ fn make_sapling_pczt(
     set_sapling_user_addresses(pczt, &meta, outputs)
 }
 
+/// Build a single-output Orchard PCZT paying `recipient` `value` with the given 512-byte `memo`.
+/// Used to test that the dialog surfaces a payment memo and to produce a tamperable output.
+#[allow(clippy::too_many_arguments)]
+fn make_orchard_pczt_with_memo(
+    rng: &mut StdRng,
+    spend_fvk: &FullViewingKey,
+    spend_value: u64,
+    out_ovk: Option<OutgoingViewingKey>,
+    recipient: Address,
+    value: u64,
+    memo: [u8; 512],
+) -> pczt::Pczt {
+    let note = make_note(rng, spend_fvk, spend_value);
+    let cmx: ExtractedNoteCommitment = note.commitment().into();
+    let sibling = MerkleHashOrchard::from_cmx(&cmx);
+    let path = MerklePath::from_parts(0, [sibling; 32]);
+    let anchor = path.root(cmx);
+    let mut builder = Builder::new(
+        BundleType::DEFAULT,
+        BundleVersion::orchard_v2(),
+        BundleVersion::orchard_v2().default_flags(),
+        anchor,
+    )
+    .expect("Builder::new");
+    builder
+        .add_spend(spend_fvk.clone(), note, path)
+        .expect("add_spend");
+    builder
+        .add_output(out_ovk.clone(), recipient, NoteValue::from_raw(value), memo)
+        .expect("add_output");
+    let (bundle, meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
+    let parts = PcztParts {
+        params: Network::TestNetwork,
+        version: TxVersion::V5,
+        consensus_branch_id: BranchId::Nu5,
+        lock_time: 0,
+        expiry_height: BlockHeight::from_u32(0),
+        transparent: None,
+        sapling: None,
+        orchard: Some(bundle),
+        ironwood: None,
+    };
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts");
+    set_orchard_like_user_addresses(pczt, &meta, &[(out_ovk, recipient, value)], false)
+}
+
+/// Corrupt the `enc_ciphertext` of the first real Orchard output while leaving `cmx` intact:
+/// the note commitment still verifies, but neither the recipient nor our OVK can decrypt the
+/// output. Reproduces the Issue-D attack at the byte level on a genuinely-built PCZT.
+fn tamper_orchard_enc_ciphertext(pczt: pczt::Pczt) -> pczt::Pczt {
+    let mut ct: Option<Vec<u8>> = None;
+    let _ = Verifier::new(pczt.clone())
+        .with_orchard::<Infallible, _>(|bundle| {
+            for action in bundle.actions() {
+                if action.output().value().map(|v| v.inner()) != Some(0) {
+                    ct = Some(action.output().encrypted_note().enc_ciphertext.0.to_vec());
+                }
+            }
+            Ok(())
+        })
+        .expect("walk orchard bundle");
+    let ct = ct.expect("a real orchard output to tamper");
+    let mut bytes = pczt.serialize().expect("serialize pczt");
+    let pos = bytes
+        .windows(ct.len())
+        .position(|w| w == ct.as_slice())
+        .expect("enc_ciphertext present in serialization");
+    bytes[pos] ^= 0xFF;
+    pczt::Pczt::parse(&bytes).expect("re-parse tampered pczt")
+}
+
 fn write_fixture(name: &str, pczt: &pczt::Pczt) {
     let path = format!(
         "{}/tests/fixtures/{}.pczt",
@@ -803,4 +876,77 @@ fn generate_fixtures() {
         )],
     );
     write_fixture("self_send_external", &self_send);
+
+    // honest_memo: a payment to the bridge carrying a text memo — describe must surface it.
+    // (Appended last to preserve the shared RNG order of every fixture above.)
+    let mut memo = [0u8; 512];
+    let memo_text = b"Payment for invoice 42";
+    memo[..memo_text.len()].copy_from_slice(memo_text);
+    let honest_memo = make_orchard_pczt_with_memo(
+        &mut rng,
+        &our,
+        100_000,
+        Some(our_ext_ovk.clone()),
+        bridge_addr,
+        90_000,
+        memo,
+    );
+    write_fixture("honest_memo", &honest_memo);
+
+    // tampered_ciphertext: an honest payment whose enc_ciphertext is corrupted after building.
+    // cmx still verifies (so describe shows it `verified`), but the recipient cannot detect the
+    // note, so validate must refuse. (Appended last.)
+    let tampered = tamper_orchard_enc_ciphertext(make_orchard_pczt_with_memo(
+        &mut rng,
+        &our,
+        100_000,
+        Some(our_ext_ovk.clone()),
+        bridge_addr,
+        90_000,
+        [0u8; 512],
+    ));
+    write_fixture("tampered_ciphertext", &tampered);
+
+    // realistic_send: exactly what OvkPolicy::Sender produces — an external payment carrying the
+    // external OVK, and change carrying NO OVK (internal_ovk is None under Sender, so its
+    // out_ciphertext is random). The ciphertext gate must accept the payment via OVK recovery AND
+    // the change via IVK trial-decryption. This is the production regression guard. (Appended last.)
+    let realistic = make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[
+            (Some(our_ext_ovk.clone()), bridge_addr, 50_000),
+            (None, our_change_addr, 40_000),
+        ],
+    );
+    write_fixture("realistic_send", &realistic);
+
+    // tampered_change: the audit's actual repro — a self/change output (no OVK, as Sender produces)
+    // whose enc_ciphertext is corrupted. cmx still verifies, but IVK trial-decryption fails, so the
+    // gate must refuse: the user's own change would otherwise be undiscoverable. (Appended last.)
+    let tampered_change = tamper_orchard_enc_ciphertext(make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[(None, our_change_addr, 90_000)],
+    ));
+    write_fixture("tampered_change", &tampered_change);
+
+    // spoof_memo: a payment whose memo embeds newlines to try to forge extra dialog lines. The
+    // decoder must fold control chars to spaces so the displayed memo stays a single line.
+    // (Appended last.)
+    let mut spoof_memo = [0u8; 512];
+    let spoof_text = b"Pay bridge\n   Pays: attacker UA\n   50.0 ZEC checkmark";
+    spoof_memo[..spoof_text.len()].copy_from_slice(spoof_text);
+    let spoof_memo_pczt = make_orchard_pczt_with_memo(
+        &mut rng,
+        &our,
+        100_000,
+        Some(our_ext_ovk.clone()),
+        bridge_addr,
+        90_000,
+        spoof_memo,
+    );
+    write_fixture("spoof_memo", &spoof_memo_pczt);
 }

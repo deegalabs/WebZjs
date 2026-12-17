@@ -106,6 +106,9 @@ struct Analysis {
     /// A payment to someone else carries no `user_address`, or one that doesn't pay the
     /// output's real receiver — no verified recipient to show, so refuse.
     recipient_unverifiable: bool,
+    /// A real output's `enc_ciphertext` did not decrypt to the signed note, so we cannot prove its
+    /// recipient can detect the payment — refuse.
+    ciphertext_unverifiable: bool,
     /// ZIP-317 logical action count, for the conventional-fee floor.
     logical_actions: u64,
 }
@@ -173,6 +176,13 @@ pub fn pczt_validate_inner(
         return Err(Error::PcztValidate(
             "a payment's recipient address could not be verified against the transaction; \
              refusing to sign"
+                .into(),
+        ));
+    }
+    if a.ciphertext_unverifiable {
+        return Err(Error::PcztValidate(
+            "a shielded output's ciphertext could not be verified; the recipient may be unable \
+             to detect the payment, refusing to sign"
                 .into(),
         ));
     }
@@ -279,6 +289,85 @@ fn user_address_pays_sapling(
     }
 }
 
+/// Longest memo we surface to the dialog; longer text is truncated with an ellipsis.
+const MEMO_DISPLAY_CAP: usize = 200;
+
+/// Decode a memo for display; `None` for empty/non-text. Sanitized for one line: control chars
+/// fold to spaces (so a crafted memo can't forge extra dialog rows) and the text is length-capped.
+fn decode_memo(memo: &[u8; 512]) -> Option<String> {
+    match zcash_protocol::memo::Memo::from_bytes(&memo[..]) {
+        Ok(zcash_protocol::memo::Memo::Text(text)) => {
+            let cleaned: String = text
+                .to_string()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let s = cleaned.trim();
+            if s.is_empty() {
+                None
+            } else if s.chars().count() > MEMO_DISPLAY_CAP {
+                Some(s.chars().take(MEMO_DISPLAY_CAP).collect::<String>() + "…")
+            } else {
+                Some(s.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Prove the ciphertext decrypts to the signed note (recipient can detect it) + return its memo;
+/// `None` = tampered → refuse. Own outputs via IVK (Sender leaves change no OVK), else external OVK.
+fn recover_orchard_memo(
+    action: &orchard::pczt::Action,
+    ofvk: &OrchardFvk,
+    bundle_version: orchard::bundle::BundleVersion,
+) -> Option<[u8; 512]> {
+    for scope in [Scope::External, Scope::Internal] {
+        let ivk = orchard::keys::PreparedIncomingViewingKey::new(&ofvk.to_ivk(scope));
+        if let Ok(Some((_note, _addr, memo))) = action.decrypt_output_with_ivk(&ivk, bundle_version)
+        {
+            return Some(memo);
+        }
+    }
+    match action.recover_output_with_ovk(&ofvk.to_ovk(Scope::External), bundle_version) {
+        Ok(Some((_note, _addr, memo))) => Some(memo),
+        _ => None,
+    }
+}
+
+/// Sapling [`recover_orchard_memo`]: rebuild the `OutputDescription` (recovery ignores the zk-proof,
+/// so a placeholder stands in) then check own outputs by IVK and external payments by OVK.
+fn recover_sapling_memo(
+    output: &sapling::pczt::Output,
+    dfvk: &sapling::zip32::DiversifiableFullViewingKey,
+) -> Option<[u8; 512]> {
+    let zkproof = output.zkproof().unwrap_or([0u8; 192]);
+    let desc = sapling::bundle::OutputDescription::from_parts(
+        output.cv().clone(),
+        *output.cmu(),
+        output.ephemeral_key().clone(),
+        *output.enc_ciphertext(),
+        *output.out_ciphertext(),
+        zkproof,
+    );
+    for scope in [Scope::External, Scope::Internal] {
+        let ivk = sapling::keys::PreparedIncomingViewingKey::new(&dfvk.to_ivk(scope));
+        if let Some((_note, _addr, memo)) = sapling::note_encryption::try_sapling_note_decryption(
+            &ivk,
+            &desc,
+            sapling::note_encryption::Zip212Enforcement::On,
+        ) {
+            return Some(memo);
+        }
+    }
+    sapling::note_encryption::try_sapling_output_recovery(
+        &dfvk.to_ovk(Scope::External),
+        &desc,
+        sapling::note_encryption::Zip212Enforcement::On,
+    )
+    .map(|(_note, _addr, memo)| memo)
+}
+
 /// True iff this Orchard spend is recoverable under `ofvk`.
 ///
 /// Attribution is made **only** via the nullifier bind: [`verify_nullifier`]
@@ -327,7 +416,14 @@ fn analyze_orchard_like_bundle(
     cv_mismatch: &mut bool,
     output_commitment_mismatch: &mut bool,
     recipient_unverifiable: &mut bool,
+    ciphertext_unverifiable: &mut bool,
 ) -> u64 {
+    // Orchard pool (any protocol version) uses the Orchard note-encryption domain; Ironwood its own.
+    let bundle_version = if pool == pool::IRONWOOD {
+        orchard::bundle::BundleVersion::ironwood_v3()
+    } else {
+        orchard::bundle::BundleVersion::orchard_v3()
+    };
     // ZIP-317 logical actions, excluding fully-dummy padding the builder inserts
     // (both spend and output value 0). Such padding is invisible in the display
     // yet would otherwise inflate the fee band — see SECURITY_REPORT.md Finding 2.
@@ -417,13 +513,23 @@ fn analyze_orchard_like_bundle(
                         None
                     }
                 };
+                // Prove the recipient can detect this output and surface its memo; an undecryptable
+                // ciphertext is refused.
+                let memo = match ofvk.and_then(|k| recover_orchard_memo(action, k, bundle_version))
+                {
+                    Some(m) => decode_memo(&m),
+                    None => {
+                        *ciphertext_unverifiable = true;
+                        None
+                    }
+                };
                 *total_out = total_out.saturating_add(value);
                 outputs.push(PcztOutputSummary {
                     pool: pool.into(),
                     recipient,
                     user_address,
                     value,
-                    memo: None,
+                    memo,
                     is_change,
                     is_ours,
                     verified,
@@ -531,6 +637,7 @@ fn analyze(
     let mut cv_mismatch = false;
     let mut output_commitment_mismatch = false;
     let mut recipient_unverifiable = false;
+    let mut ciphertext_unverifiable = false;
     let mut n_orchard_actions: u64 = 0;
     let mut n_ironwood_actions: u64 = 0;
     let mut n_sapling_actions: u64 = 0;
@@ -556,6 +663,7 @@ fn analyze(
                 &mut cv_mismatch,
                 &mut output_commitment_mismatch,
                 &mut recipient_unverifiable,
+                &mut ciphertext_unverifiable,
             );
             Ok(())
         })
@@ -586,6 +694,7 @@ fn analyze(
                 &mut cv_mismatch,
                 &mut output_commitment_mismatch,
                 &mut recipient_unverifiable,
+                &mut ciphertext_unverifiable,
             );
             Ok(())
         })
@@ -668,13 +777,21 @@ fn analyze(
                                 None
                             }
                         };
+                        // Same ciphertext + memo check as Orchard; an undecryptable output refuses.
+                        let memo = match sdfvk.and_then(|k| recover_sapling_memo(output, k)) {
+                            Some(m) => decode_memo(&m),
+                            None => {
+                                ciphertext_unverifiable = true;
+                                None
+                            }
+                        };
                         total_out = total_out.saturating_add(value);
                         outputs.push(PcztOutputSummary {
                             pool: pool::SAPLING.into(),
                             recipient,
                             user_address,
                             value,
-                            memo: None,
+                            memo,
                             is_change,
                             // We only positively detect the internal (change) scope for
                             // Sapling here; treat that as the extent of "ours". A
@@ -772,6 +889,7 @@ fn analyze(
         cv_mismatch,
         output_commitment_mismatch,
         recipient_unverifiable,
+        ciphertext_unverifiable,
         logical_actions,
     })
 }
