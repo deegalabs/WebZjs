@@ -53,6 +53,8 @@ type PcztSummary = {
   total_in: number | bigint;
   total_out: number | bigint;
   fee: number | bigint;
+  expiry_height: number;
+  lock_time: number;
   migration: MigrationSummary | null;
 };
 
@@ -207,6 +209,9 @@ export async function signPczt(
       <Text>
         Total sent: <Bold>{`${zatsToZec(verifiedOutgoing)} ZEC`}</Bold> · Fee:{' '}
         <Bold>{`${zatsToZec(summary.fee)} ZEC`}</Bold>
+      </Text>
+      <Text>
+        Expires at block: <Bold>{String(summary.expiry_height)}</Bold>
       </Text>
       <Text>
         Compare each "Pays" address above with the address you intended to pay.

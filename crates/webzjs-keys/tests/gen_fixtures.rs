@@ -159,11 +159,34 @@ fn set_orchard_like_user_addresses(
     updated.expect("set user_address").finish()
 }
 
+/// Nonzero `expiry_height` so honest fixtures pass the expiry gate (any nonzero value works).
+const FIXTURE_EXPIRY_HEIGHT: u32 = 3_000_040;
+
 fn make_orchard_pczt(
     rng: &mut StdRng,
     spend_fvk: &FullViewingKey,
     spend_value: u64,
     outputs: &[(Option<OutgoingViewingKey>, Address, u64)],
+) -> pczt::Pczt {
+    make_orchard_pczt_lifetime(
+        rng,
+        spend_fvk,
+        spend_value,
+        outputs,
+        FIXTURE_EXPIRY_HEIGHT,
+        0,
+    )
+}
+
+/// As [`make_orchard_pczt`], but with a caller-chosen expiry height and lock time — for the
+/// transaction-lifetime fixtures (expiry disabled / nonzero lock time).
+fn make_orchard_pczt_lifetime(
+    rng: &mut StdRng,
+    spend_fvk: &FullViewingKey,
+    spend_value: u64,
+    outputs: &[(Option<OutgoingViewingKey>, Address, u64)],
+    expiry_height: u32,
+    lock_time: u32,
 ) -> pczt::Pczt {
     let note = make_note(rng, spend_fvk, spend_value);
     let cmx: ExtractedNoteCommitment = note.commitment().into();
@@ -203,8 +226,8 @@ fn make_orchard_pczt(
         params: Network::TestNetwork,
         version: TxVersion::V5,
         consensus_branch_id: BranchId::Nu5,
-        lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        lock_time,
+        expiry_height: BlockHeight::from_u32(expiry_height),
         transparent: None,
         sapling: None,
         orchard: Some(bundle),
@@ -260,7 +283,7 @@ fn make_ironwood_pczt(
         version: TxVersion::V6,
         consensus_branch_id: BranchId::Nu6_3,
         lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
         transparent: None,
         sapling: None,
         orchard: None,
@@ -330,7 +353,7 @@ fn make_turnstile_migration_pczt(
         version: TxVersion::V6,
         consensus_branch_id: BranchId::Nu6_3,
         lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
         transparent: None,
         sapling: None,
         orchard: Some(orchard_bundle),
@@ -417,7 +440,7 @@ fn make_transparent_pczt(
         version: TxVersion::V5,
         consensus_branch_id: BranchId::Nu5,
         lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
         transparent: Some(bundle),
         sapling: None,
         orchard: None,
@@ -537,7 +560,7 @@ fn make_sapling_pczt(
         version: TxVersion::V5,
         consensus_branch_id: BranchId::Nu5,
         lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
         transparent: None,
         sapling: Some(bundle),
         orchard: None,
@@ -583,7 +606,7 @@ fn make_orchard_pczt_with_memo(
         version: TxVersion::V5,
         consensus_branch_id: BranchId::Nu5,
         lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
         transparent: None,
         sapling: None,
         orchard: Some(bundle),
@@ -949,4 +972,26 @@ fn generate_fixtures() {
         spoof_memo,
     );
     write_fixture("spoof_memo", &spoof_memo_pczt);
+
+    // expiry_disabled: honest payment with expiry 0 (never expires) — must be refused. (Appended last.)
+    let expiry_disabled = make_orchard_pczt_lifetime(
+        &mut rng,
+        &our,
+        100_000,
+        &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
+        0,
+        0,
+    );
+    write_fixture("expiry_disabled", &expiry_disabled);
+
+    // future_lock_time: honest payment with a nonzero lock time webzjs never sets — must be refused. (Appended last.)
+    let future_lock_time = make_orchard_pczt_lifetime(
+        &mut rng,
+        &our,
+        100_000,
+        &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
+        FIXTURE_EXPIRY_HEIGHT,
+        500_000,
+    );
+    write_fixture("future_lock_time", &future_lock_time);
 }

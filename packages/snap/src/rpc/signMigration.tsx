@@ -44,6 +44,8 @@ type PcztSummary = {
   total_in: number | bigint;
   total_out: number | bigint;
   fee: number | bigint;
+  expiry_height: number;
+  lock_time: number;
   migration: unknown;
 };
 
@@ -146,6 +148,9 @@ export async function signMigration(
       <Text>
         Moving <Bold>{`${zatsToZec(sweptToPortable)} ZEC`}</Bold> · Fee:{' '}
         <Bold>{`${zatsToZec(active.fee)} ZEC`}</Bold>
+      </Text>
+      <Text>
+        Expires at block: <Bold>{String(active.expiry_height)}</Bold>
       </Text>
       <Text>
         After you approve, your browser may freeze for a few minutes while the

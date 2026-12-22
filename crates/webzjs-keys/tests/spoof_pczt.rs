@@ -1033,3 +1033,90 @@ fn memo_control_chars_are_sanitized() {
     );
     verdict("a newline-laden memo is flattened to one line; no forged dialog rows");
 }
+
+/// A zero expiry never expires: a signed copy could be withheld and broadcast later, so refuse.
+#[test]
+fn expiry_disabled_is_refused() {
+    case(
+        "expiry_disabled_is_refused",
+        "a payment with expiry height 0 — the signed tx would never expire",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("expiry_disabled");
+    line("fixture: expiry_disabled.pczt (honest payment, expiry_height = 0)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    assert_eq!(
+        summary.expiry_height, 0,
+        "the summary must surface the disabled expiry"
+    );
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a zero expiry height must be refused");
+    assert!(
+        format!("{err:?}").contains("expiry"),
+        "refusal must cite the disabled expiry, got: {err:?}"
+    );
+    verdict("a never-expiring transaction is REJECTED (bounded-lifetime gate)");
+}
+
+/// A nonzero lock time could delay the tx; webzjs never sets one, so refuse.
+#[test]
+fn future_lock_time_is_refused() {
+    case(
+        "future_lock_time_is_refused",
+        "a payment carrying a nonzero lock time — webzjs never builds one",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("future_lock_time");
+    line("fixture: future_lock_time.pczt (honest payment, lock_time = 500_000)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    assert_eq!(
+        summary.lock_time, 500_000,
+        "the lock time must be computed in-core and surfaced"
+    );
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a nonzero lock time must be refused");
+    assert!(
+        format!("{err:?}").contains("lock time"),
+        "refusal must cite the lock time, got: {err:?}"
+    );
+    verdict("a lock-timed transaction is REJECTED (bounded-lifetime gate)");
+}
+
+/// A real send carries a nonzero expiry and no lock time, and must still pass the gate.
+#[test]
+fn honest_send_has_bounded_lifetime() {
+    case(
+        "honest_send_has_bounded_lifetime",
+        "a real send must carry a nonzero expiry and zero lock time, and still validate",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("honest_bridge_deposit");
+    line("fixture: honest_bridge_deposit.pczt (pay bridge 50k + 40k change)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    assert!(
+        summary.expiry_height != 0,
+        "an honest send must carry a bounded (nonzero) expiry"
+    );
+    assert_eq!(summary.lock_time, 0, "an honest send sets no lock time");
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "the lifetime gate must accept a normal bounded send"
+    );
+    verdict("a normal send (bounded expiry, no lock time) is ACCEPTED");
+}

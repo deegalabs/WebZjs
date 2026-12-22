@@ -109,6 +109,8 @@ struct Analysis {
     /// A real output's `enc_ciphertext` did not decrypt to the signed note, so we cannot prove its
     /// recipient can detect the payment — refuse.
     ciphertext_unverifiable: bool,
+    /// Lock time could not be determined (conflicting per-input requirements) — refuse.
+    lock_time_undeterminable: bool,
     /// ZIP-317 logical action count, for the conventional-fee floor.
     logical_actions: u64,
 }
@@ -185,6 +187,29 @@ pub fn pczt_validate_inner(
              to detect the payment, refusing to sign"
                 .into(),
         ));
+    }
+    // Zero expiry never expires: the signed tx could be withheld and broadcast later.
+    if a.summary.expiry_height == 0 {
+        return Err(Error::PcztValidate(
+            "transaction expiry is disabled (expiry height 0); it would never expire, refusing \
+             to sign"
+                .into(),
+        ));
+    }
+    // Undeterminable lock time (conflicting requirements) → unextractable tx; refuse.
+    if a.lock_time_undeterminable {
+        return Err(Error::PcztValidate(
+            "transaction lock time cannot be determined (conflicting input lock requirements), \
+             refusing to sign"
+                .into(),
+        ));
+    }
+    // webzjs never sets a lock time; refuse any nonzero committed value.
+    if a.summary.lock_time != 0 {
+        return Err(Error::PcztValidate(format!(
+            "transaction has a nonzero lock time ({}) that could delay it, refusing to sign",
+            a.summary.lock_time
+        )));
     }
     if let Some(unprovable) = a.summary.outputs.iter().find(|o| !o.verified) {
         return Err(Error::PcztValidate(format!(
@@ -644,6 +669,14 @@ fn analyze(
     let mut n_tin: u64 = 0;
     let mut n_tout: u64 = 0;
 
+    // Lifetime fields, read from the global before `Verifier` consumes the PCZT. Lock time is
+    // computed via BIP-370, never from the caller (`None` = conflicting requirements → refuse).
+    let expiry_height = *pczt.global().expiry_height();
+    let determined_lock_time =
+        pczt::common::determine_lock_time(pczt.global(), pczt.transparent().inputs());
+    let lock_time_undeterminable = determined_lock_time.is_none();
+    let lock_time = determined_lock_time.unwrap_or(0);
+
     // Each `with_*` closure runs to completion before the next, so the mutable
     // borrows of the accumulators above never overlap.
     let verifier = Verifier::new(pczt);
@@ -879,6 +912,8 @@ fn analyze(
         total_in,
         total_out,
         fee: total_in.saturating_sub(total_out),
+        expiry_height,
+        lock_time,
         migration,
     };
 
@@ -890,6 +925,7 @@ fn analyze(
         output_commitment_mismatch,
         recipient_unverifiable,
         ciphertext_unverifiable,
+        lock_time_undeterminable,
         logical_actions,
     })
 }

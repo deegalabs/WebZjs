@@ -156,6 +156,24 @@ struct TxAccumulator {
     expiry_height: Option<BlockHeight>,
 }
 
+/// The txid (hex) of a still-pending Sent transaction for this account, if any. A pending Sent tx
+/// may already be on-chain, so building a new payment that spends different notes while it is live
+/// risks paying the recipient twice. Pending txs sort to the top, so scanning all entries is exact.
+pub fn find_pending_sent_tx(
+    db: &MemoryWalletDb<Network>,
+    account_id: u32,
+    chain_tip_height: Option<u32>,
+) -> Result<Option<String>, Error> {
+    let history = extract_transaction_history(db, account_id, chain_tip_height, u32::MAX, 0)?;
+    Ok(history
+        .transactions
+        .into_iter()
+        .find(|tx| {
+            tx.status == TransactionStatusType::Pending && tx.tx_type == TransactionType::Sent
+        })
+        .map(|tx| tx.txid))
+}
+
 /// Extract transaction history from the wallet database
 pub fn extract_transaction_history(
     db: &MemoryWalletDb<Network>,

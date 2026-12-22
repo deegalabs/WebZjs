@@ -498,6 +498,23 @@ impl WebWallet {
         value: u64,
     ) -> Result<Pczt, Error> {
         let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+        // Core double-pay guard: refuse a new payment while one of our Sent txs is still pending
+        // (it may already be on-chain). Enforced here in WASM so a bypassed UI guard can't build a
+        // second, note-disjoint payment. The caller must rebroadcast that tx or wait.
+        let chain_tip_height = self
+            .inner
+            .get_wallet_summary()
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.chain_tip_height().into());
+        let pending = {
+            let db = self.inner.db.read().await;
+            super::transaction_history::find_pending_sent_tx(&db, account_id, chain_tip_height)?
+        };
+        if let Some(txid) = pending {
+            return Err(Error::PendingTransaction(txid));
+        }
         self.inner
             .pczt_create(AccountId::from(account_id), to_address, value)
             .await
