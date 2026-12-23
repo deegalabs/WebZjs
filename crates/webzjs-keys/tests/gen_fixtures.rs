@@ -797,18 +797,19 @@ fn generate_fixtures() {
     );
     write_fixture("honest_ironwood", &honest_iw);
 
-    // self_migrate_ironwood: the realistic Path-A shape — the whole balance moves
-    // into a single Ironwood output paying OUR OWN address (a self-migration),
-    // 10_000 fee. `describe` must recognise a clean Path-A migration with
-    // `to_self = true` and `is_clean_path_a = true`.
     let our_ext_addr = our.address_at(0u32, Scope::External);
-    let self_migrate = make_ironwood_pczt(
+
+    // migration_to_foreign: a real Orchard→Ironwood migration whose output pays an ATTACKER,
+    // not us — the adversarial case. `describe` must flag `to_self = false`.
+    let migration_to_foreign = make_turnstile_migration_pczt(
         &mut rng,
         &our,
         100_000,
-        &[(Some(our_ext_ovk.clone()), our_ext_addr, 90_000)],
+        Some(our_ext_ovk.clone()),
+        attacker_addr,
+        90_000,
     );
-    write_fixture("self_migrate_ironwood", &self_migrate);
+    write_fixture("migration_to_foreign", &migration_to_foreign);
 
     // turnstile_migration: the REAL Path-A shape — an Orchard bundle spending
     // 100_000 of our Orchard note (leaving Orchard) + an Ironwood bundle with one

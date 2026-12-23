@@ -17,8 +17,8 @@ import {
 import { getSeed, getActiveDerivationVersion } from '../utils/getSeed';
 import { SignPcztParams } from 'src/types';
 import { NETWORK } from '../config';
-
-const ZATS_PER_ZEC = 100_000_000n;
+import { classifyMigration } from '../utils/migrationDecision';
+import { assessOutputs, zatsToZec } from '../utils/pcztDisplay';
 
 /**
  * A single output recovered from a PCZT by `pczt_describe`. Mirrors
@@ -57,27 +57,6 @@ type PcztSummary = {
   lock_time: number;
   migration: MigrationSummary | null;
 };
-
-/** Parse a ZEC decimal string into zatoshis, without floating-point error. */
-function zecToZats(zec: string): bigint {
-  const [whole, fracRaw = ''] = zec.trim().split('.');
-  // ZEC has exactly 8 decimal places (zatoshis). Reject extra precision rather
-  // than silently truncating it — a truncated claim could otherwise match the
-  // verified amount and suppress the mismatch warning. See SECURITY_REPORT.md
-  // Finding 3.
-  if (fracRaw.length > 8) {
-    throw new Error(`amount has more than 8 decimal places: ${zec}`);
-  }
-  const frac = (fracRaw + '00000000').slice(0, 8);
-  return BigInt(whole || '0') * ZATS_PER_ZEC + BigInt(frac || '0');
-}
-
-/** Format zatoshis as a ZEC string with 8 decimal places. */
-function zatsToZec(zats: number | bigint): string {
-  const z = BigInt(zats);
-  const frac = (z % ZATS_PER_ZEC).toString().padStart(8, '0');
-  return `${z / ZATS_PER_ZEC}.${frac}`;
-}
 
 export async function signPczt(
   { pcztHexTring, signDetails }: SignPcztParams,
@@ -121,19 +100,14 @@ export async function signPczt(
     );
   }
 
+  // Decision facts derived from the verified outputs and the site's claim. A split
+  // payment can match the claimed total while routing value to an attacker, so the
+  // recipient count is checked too, not just the aggregate amount.
   const recipientOutputs = summary.outputs.filter((o) => !o.is_change);
-  const verifiedOutgoing = recipientOutputs.reduce(
-    (acc, o) => acc + BigInt(o.value),
-    0n,
+  const { verifiedOutgoing, amountMatches, multiplePayments } = assessOutputs(
+    summary.outputs,
+    signDetails.amount,
   );
-
-  // Defense-in-depth: compare the site's claim against what the PCZT actually does.
-  const claimedZats = zecToZats(signDetails.amount);
-  const amountMatches = claimedZats === verifiedOutgoing;
-
-  // Warn on extra outputs: a split payment can match the claimed total while routing
-  // value to an attacker, so the aggregate amount check alone is not enough.
-  const multiplePayments = recipientOutputs.length > 1;
 
   // Show the full user-entered address (verified in the core to pay the real receiver)
   // so the user can compare it with who they meant to pay.
@@ -164,6 +138,7 @@ export async function signPczt(
   // PCZT itself, not the caller. A destination that is not our own wallet is a hard
   // red flag (funds would leave to a third party under the guise of "migration").
   const migration = summary.migration;
+  const migrationClass = classifyMigration(migration);
   const migrationSection = migration ? (
     <Box>
       <Heading>Migrate to Ironwood</Heading>
@@ -176,9 +151,9 @@ export async function signPczt(
         pool boundary exposes the transfer amount; approving is your consent to make
         it public.
       </Text>
-      {migration.to_self && migration.is_clean_path_a ? (
+      {migrationClass === 'clean-self' ? (
         <Text>✓ Destination is your own wallet (self-migration).</Text>
-      ) : !migration.to_self ? (
+      ) : migrationClass === 'not-self' ? (
         <Text>
           ⚠ <Bold>WARNING: this does NOT migrate to your own wallet.</Bold> The
           Ironwood funds go to another address. Do not approve unless you intend to

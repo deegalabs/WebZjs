@@ -596,22 +596,20 @@ fn ironwood_payment_is_described_and_accepted() {
     verdict("Ironwood output is described + verified; migration to a FOREIGN address flagged (to_self=false)");
 }
 
-/// NU6.3 Path-A self-migration: the whole balance moves into a single Ironwood
-/// output paying our OWN address. `describe` must recognise a clean Path-A
-/// migration (`to_self = true`, `is_clean_path_a = true`) for the migrated amount,
-/// and the balanced transaction must validate.
+/// A real Orchard→Ironwood migration whose Ironwood output pays an ATTACKER, not us.
+/// `describe` must flag `to_self = false` even though the single-output form looks clean.
 #[test]
-fn self_migration_is_recognized() {
+fn migration_to_foreign_is_flagged() {
     case(
-        "self_migration_is_recognized",
-        "NU6.3 Path-A: move funds into Ironwood paying our OWN address (a self-migration)",
+        "migration_to_foreign_is_flagged",
+        "NU6.3 Path-A shape, but the Ironwood output pays an attacker — not a self-migration",
     );
     let ufvk = our_ufvk();
-    let pczt = load_pczt("self_migrate_ironwood");
-    line("fixture: self_migrate_ironwood.pczt (Ironwood output → our own address, fee 10k)");
+    let pczt = load_pczt("migration_to_foreign");
+    line("fixture: migration_to_foreign.pczt (Orchard spend 100k → Ironwood 90k to ATTACKER)");
 
     let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
-        .expect("describe must succeed on a self-migration PCZT");
+        .expect("describe must succeed on a cross-pool migration PCZT");
     narrate_describe(&summary);
 
     let migration = summary
@@ -623,20 +621,17 @@ fn self_migration_is_recognized() {
         "migrated amount = Ironwood output value"
     );
     assert!(
-        migration.to_self,
-        "migrating to our own address must be flagged as a self-migration"
+        !migration.to_self,
+        "an Ironwood output to a foreign address must NOT be flagged as a self-migration"
     );
+    // The Ironwood output is not ours, so the dialog shows the "does NOT migrate to your
+    // own wallet" hard warning rather than the clean-self path.
+    let out = &summary.outputs[0];
     assert!(
-        migration.is_clean_path_a,
-        "one Ironwood output, no third-party outputs = a clean Path-A migration"
+        !out.is_ours,
+        "the migration output must be attributed to a foreign address"
     );
-    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
-    narrate_validate(&result);
-    assert!(
-        result.is_ok(),
-        "a balanced self-migration under our key must validate"
-    );
-    verdict("recognised as a clean Path-A SELF-migration (to_self=true, clean_path_a=true)");
+    verdict("a migration to a foreign address is flagged to_self=false (hard dialog warning)");
 }
 
 /// NU6.3 Path-A **turnstile** migration — the real cross-pool shape: an Orchard
@@ -702,6 +697,24 @@ fn turnstile_migration_end_to_end() {
         "a well-formed turnstile migration under our key must validate"
     );
     verdict("full Orchard→Ironwood migration: in/out/fee correct, self-migration, ACCEPTED");
+}
+
+/// The sign gate must accept a well-formed migration: `pczt_sign_inner` signs the Orchard
+/// spend and the Ironwood output together — the migration signing path, previously untested.
+#[test]
+fn sign_accepts_a_turnstile_migration() {
+    case(
+        "sign_accepts_a_turnstile_migration",
+        "the signer is called on a well-formed Orchard→Ironwood self-migration",
+    );
+    block_on(pczt_sign_inner(
+        Network::TestNetwork,
+        load_pczt("turnstile_migration"),
+        our_usk(),
+        our_seed_fp(),
+    ))
+    .expect("the validation gate must not reject a well-formed migration");
+    verdict("a clean turnstile migration signs — sign_orchard + sign_ironwood exercised");
 }
 
 /// The bridge's transparent address (external/0), encoded exactly as
