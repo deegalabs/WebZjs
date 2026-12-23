@@ -498,6 +498,23 @@ impl WebWallet {
         value: u64,
     ) -> Result<Pczt, Error> {
         let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+        // Core double-pay guard: refuse a new payment while one of our Sent txs is still pending
+        // (it may already be on-chain). Enforced here in WASM so a bypassed UI guard can't build a
+        // second, note-disjoint payment. The caller must rebroadcast that tx or wait.
+        let chain_tip_height = self
+            .inner
+            .get_wallet_summary()
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.chain_tip_height().into());
+        let pending = {
+            let db = self.inner.db.read().await;
+            super::transaction_history::find_pending_sent_tx(&db, account_id, chain_tip_height)?
+        };
+        if let Some(txid) = pending {
+            return Err(Error::PendingTransaction(txid));
+        }
         self.inner
             .pczt_create(AccountId::from(account_id), to_address, value)
             .await
@@ -535,10 +552,22 @@ impl WebWallet {
             .map(Into::into)
     }
 
-    /// Broadcasts the transaction in `pczt` and returns its txid (raw-byte hex), so the
-    /// caller can poll `get_transaction_history` for confirmation.
-    pub async fn pczt_send(&self, pczt: Pczt) -> Result<String, Error> {
-        self.inner.pczt_send(pczt.into()).await
+    /// Stores and broadcasts the tx, returning `{ status, txid, ... }`: `"sent"`, or
+    /// `"broadcast_failed"` (tx stored, may be on-chain — rebroadcast the txid, don't resend).
+    pub async fn pczt_send(&self, pczt: Pczt) -> Result<JsValue, Error> {
+        let outcome = self.inner.pczt_send(pczt.into()).await?;
+        Ok(serde_wasm_bindgen::to_value(&outcome)?)
+    }
+
+    /// Rebroadcast a stored tx by its 32-byte txid. Idempotent — a tx the network already has
+    /// cannot be mined twice. Returns the same `{ status, txid, ... }` shape as `pczt_send`.
+    pub async fn rebroadcast_transaction(&self, txid: Vec<u8>) -> Result<JsValue, Error> {
+        let txid_arr: [u8; 32] = txid.as_slice().try_into().map_err(|_| Error::TxIdParse)?;
+        let outcome = self
+            .inner
+            .rebroadcast_transaction(TxId::from_bytes(txid_arr))
+            .await?;
+        Ok(serde_wasm_bindgen::to_value(&outcome)?)
     }
 
     pub fn pczt_combine(&self, pczts: Vec<Pczt>) -> Result<Pczt, Error> {

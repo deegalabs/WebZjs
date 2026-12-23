@@ -20,8 +20,8 @@ import {
   PORTABLE_DERIVATION_VERSION,
 } from '../utils/getSeed';
 import { NETWORK } from '../config';
-
-const ZATS_PER_ZEC = 100_000_000n;
+import { assessMigrationSweep } from '../utils/migrationDecision';
+import { zatsToZec } from '../utils/pcztDisplay';
 
 export type SignMigrationParams = {
   pcztHexTring: string;
@@ -44,14 +44,10 @@ type PcztSummary = {
   total_in: number | bigint;
   total_out: number | bigint;
   fee: number | bigint;
+  expiry_height: number;
+  lock_time: number;
   migration: unknown;
 };
-
-function zatsToZec(zats: number | bigint): string {
-  const z = BigInt(zats);
-  const frac = (z % ZATS_PER_ZEC).toString().padStart(8, '0');
-  return `${z / ZATS_PER_ZEC}.${frac}`;
-}
 
 /**
  * Sign the one-time v1 → v2 migration sweep. The Snap re-derives v2 itself and refuses
@@ -105,34 +101,9 @@ export async function signMigration(
       }`,
     );
   }
-  if (active.outputs.length !== v2.outputs.length) {
-    throw new Error('Migration PCZT inspection was inconsistent; refusing to sign.');
-  }
-
-  // Enforce: every output is either change to the signing account, or a payment to
-  // the portable (v2) account. Anything else is a swapped destination — reject.
-  let sweptToPortable = 0n;
-  for (let i = 0; i < active.outputs.length; i++) {
-    const out = active.outputs[i];
-    const v2Out = v2.outputs[i];
-    if (!out || !v2Out) {
-      throw new Error('Migration PCZT inspection was inconsistent; refusing to sign.');
-    }
-    const isChangeToSelf = out.is_change;
-    const isToPortable = v2Out.is_ours;
-    if (isChangeToSelf) continue;
-    if (isToPortable) {
-      sweptToPortable += BigInt(out.value);
-      continue;
-    }
-    throw new Error(
-      'Refusing to sign: this migration pays an address that is NOT your ' +
-        'portable account. The destination may have been tampered with.',
-    );
-  }
-  if (sweptToPortable === 0n) {
-    throw new Error('Refusing to sign: this migration moves nothing to your portable account.');
-  }
+  // Enforce the destination: every output must be change to the signing account or a
+  // payment to the portable (v2) account; anything else is a swapped destination.
+  const { sweptToPortable } = assessMigrationSweep(active.outputs, v2.outputs);
 
   const content = (
     <Box>
@@ -146,6 +117,9 @@ export async function signMigration(
       <Text>
         Moving <Bold>{`${zatsToZec(sweptToPortable)} ZEC`}</Bold> · Fee:{' '}
         <Bold>{`${zatsToZec(active.fee)} ZEC`}</Bold>
+      </Text>
+      <Text>
+        Expires at block: <Bold>{String(active.expiry_height)}</Bold>
       </Text>
       <Text>
         After you approve, your browser may freeze for a few minutes while the
