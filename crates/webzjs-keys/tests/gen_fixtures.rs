@@ -570,6 +570,98 @@ fn make_sapling_pczt(
     set_sapling_user_addresses(pczt, &meta, outputs)
 }
 
+/// A spendable sapling note owned by `dfvk` at its INTERNAL (change) address.
+fn make_sapling_change_note(
+    rng: &mut StdRng,
+    dfvk: &sapling::zip32::DiversifiableFullViewingKey,
+    value: u64,
+) -> sapling::Note {
+    let recipient = dfvk.change_address().1;
+    let mut rseed = [0u8; 32];
+    rng.fill_bytes(&mut rseed);
+    sapling::Note::from_parts(
+        recipient,
+        sapling::value::NoteValue::from_raw(value),
+        sapling::note::Rseed::AfterZip212(rseed),
+    )
+}
+
+/// Build a Sapling PCZT that spends an internal change note, added under the internal FVK so
+/// its nullifier uses the internal key — the shape of a real change-note spend.
+fn make_sapling_internal_spend_pczt(
+    rng: &mut StdRng,
+    spend_dfvk: &sapling::zip32::DiversifiableFullViewingKey,
+    spend_seed: &[u8; 32],
+    spend_value: u64,
+    outputs: &[(
+        sapling::keys::OutgoingViewingKey,
+        sapling::PaymentAddress,
+        u64,
+    )],
+) -> pczt::Pczt {
+    let note = make_sapling_change_note(rng, spend_dfvk, spend_value);
+    let node = sapling::Node::from_cmu(&note.cmu());
+    let path = sapling::MerklePath::from_parts(vec![node; 32], 0u64.into())
+        .expect("32-element merkle path");
+    let anchor = sapling::Anchor::from(path.root(node));
+
+    let mut builder = sapling::builder::Builder::new(
+        sapling::note_encryption::Zip212Enforcement::On,
+        sapling::builder::BundleType::DEFAULT,
+        anchor,
+    );
+    builder
+        .add_spend(spend_dfvk.to_internal_fvk(), note, path)
+        .expect("add_spend");
+    for (ovk, to, value) in outputs {
+        builder
+            .add_output(
+                Some(ovk.clone()),
+                *to,
+                sapling::value::NoteValue::from_raw(*value),
+                [0u8; 512],
+            )
+            .expect("add_output");
+    }
+
+    let (bundle, meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
+
+    let parts = PcztParts {
+        params: Network::TestNetwork,
+        version: TxVersion::V5,
+        consensus_branch_id: BranchId::Nu5,
+        lock_time: 0,
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
+        transparent: None,
+        sapling: Some(bundle),
+        orchard: None,
+        ironwood: None,
+    };
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts (sapling internal spend)");
+    let pczt = set_sapling_user_addresses(pczt, &meta, outputs);
+
+    // Stamp the spend's ZIP-32 derivation (m/32'/coin'/0') so the signer collects it as ours.
+    let seed_fp = SeedFingerprint::from_seed(spend_seed).expect("seed fingerprint");
+    let coin_type = Network::TestNetwork.network_type().coin_type();
+    let mut derivation = Some(
+        sapling::pczt::Zip32Derivation::parse(
+            seed_fp.to_bytes(),
+            vec![32 | HARDENED, coin_type | HARDENED, HARDENED],
+        )
+        .expect("valid sapling zip32 derivation"),
+    );
+    Updater::new(pczt)
+        .update_sapling_with(|mut up| {
+            up.update_spend_with(0, |mut s| {
+                s.set_zip32_derivation(derivation.take().expect("spend stamped once"));
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .expect("set sapling zip32_derivation")
+        .finish()
+}
+
 /// Build a single-output Orchard PCZT paying `recipient` `value` with the given 512-byte `memo`.
 /// Used to test that the dialog surfaces a payment memo and to produce a tamperable output.
 #[allow(clippy::too_many_arguments)]
@@ -995,4 +1087,19 @@ fn generate_fixtures() {
         500_000,
     );
     write_fixture("future_lock_time", &future_lock_time);
+
+    // sapling_internal_spend: spend our INTERNAL (change) Sapling note, pay the bridge 90k.
+    // describe must attribute the spend as ours (not foreign) so validate accepts. (Appended last.)
+    let sapling_internal = make_sapling_internal_spend_pczt(
+        &mut rng,
+        &our_s,
+        OUR_SEED,
+        100_000,
+        &[(
+            our_s.to_ovk(zip32::Scope::External),
+            bridge_s.default_address().1,
+            90_000,
+        )],
+    );
+    write_fixture("sapling_internal_spend", &sapling_internal);
 }

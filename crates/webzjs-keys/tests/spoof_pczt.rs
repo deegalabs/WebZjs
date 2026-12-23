@@ -448,6 +448,47 @@ fn sign_accepts_a_sapling_pczt() {
     verdict("an honest Sapling PCZT still signs — the gate + PGK path is intact");
 }
 
+/// A Sapling change note is spent from the internal scope, which uses a different nullifier
+/// key. describe must attribute it as ours (not foreign) so validate accepts the spend.
+#[test]
+fn sapling_internal_change_note_is_spendable() {
+    case(
+        "sapling_internal_change_note_is_spendable",
+        "spend our INTERNAL (change) Sapling note → pay the bridge",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("sapling_internal_spend");
+    line("fixture: sapling_internal_spend.pczt (spend our internal change note 100k → bridge 90k)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed on an internal-note spend");
+    narrate_describe(&summary);
+
+    // The internal change note is attributed as our input, not a foreign spend.
+    assert_eq!(
+        summary.total_in, 100_000,
+        "the internal change note must count as our spend"
+    );
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "spending our own internal change note must validate, not be refused as foreign"
+    );
+
+    // The signer collects this spend (its stamped derivation marks it ours) and attaches the
+    // internal proof-generation key — the one fixture that actually drives sign_sapling.
+    block_on(pczt_sign_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("sapling_internal_spend"),
+        our_usk(),
+        our_seed_fp(),
+    ))
+    .expect("signing our own internal change note must succeed");
+    verdict("internal (change) Sapling note recognised as ours, validated, and signed");
+}
+
 /// A payment whose `user_address` is absent cannot be shown as a verified recipient → refuse.
 #[test]
 fn recipient_missing_is_refused() {

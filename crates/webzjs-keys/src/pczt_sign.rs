@@ -63,6 +63,8 @@ pub async fn pczt_sign_inner(
         },
         Sapling {
             index: usize,
+            // True for a change note (internal scope): it uses a different proof-generation key.
+            internal: bool,
         },
         Transparent {
             index: usize,
@@ -118,6 +120,10 @@ pub async fn pczt_sign_inner(
             })
             .map_err(|e| Error::PcztSign(format!("Invalid PCZT: {e:?}")))?
             .with_sapling::<Infallible, _>(|bundle| {
+                let internal_fvk = usk
+                    .sapling()
+                    .to_diversifiable_full_viewing_key()
+                    .to_internal_fvk();
                 for (index, spend) in bundle.spends().iter().enumerate() {
                     if let Some(account_index) =
                         spend.zip32_derivation().as_ref().and_then(|derivation| {
@@ -127,9 +133,11 @@ pub async fn pczt_sign_inner(
                             )
                         })
                     {
+                        // A change note is spent from the internal scope, which needs its own PGK.
+                        let internal = spend.verify_nullifier(Some(&internal_fvk)).is_ok();
                         keys.entry(account_index)
                             .or_default()
-                            .push(KeyRef::Sapling { index });
+                            .push(KeyRef::Sapling { index, internal });
                     }
                 }
                 Ok(())
@@ -162,25 +170,47 @@ pub async fn pczt_sign_inner(
             .map_err(|e| Error::PcztSign(format!("Invalid PCZT: {e:?}")))?
             .finish();
 
-    // Attach the Sapling proof-generation key: the stateless worker prover has no key,
-    // so the PGK must travel in the PCZT. It grants proving/viewing only, never spend.
-    let sapling_spend_indices: Vec<usize> = keys
+    // Attach each spend's Sapling proof-generation key (the stateless worker prover has none);
+    // it grants proving/viewing only, and a change note needs its internal-scope key.
+    let sapling_spends: Vec<(usize, bool)> = keys
         .values()
         .flatten()
         .filter_map(|keyref| match keyref {
-            KeyRef::Sapling { index } => Some(*index),
+            KeyRef::Sapling { index, internal } => Some((*index, *internal)),
             _ => None,
         })
         .collect();
-    let pczt = if sapling_spend_indices.is_empty() {
+    let pczt = if sapling_spends.is_empty() {
         pczt
     } else {
-        let pgk = usk.sapling().expsk().proof_generation_key();
+        let external_pgk = usk.sapling().expsk().proof_generation_key();
+        let internal_pgk = if sapling_spends.iter().any(|(_, internal)| *internal) {
+            Some(
+                usk.sapling()
+                    .derive_internal()
+                    .ok_or_else(|| {
+                        Error::PcztSign(
+                            "cannot derive the internal Sapling key for a change-note spend".into(),
+                        )
+                    })?
+                    .expsk()
+                    .proof_generation_key(),
+            )
+        } else {
+            None
+        };
         Updater::new(pczt)
             .update_sapling_with(|mut updater| {
-                for index in &sapling_spend_indices {
+                for (index, internal) in &sapling_spends {
+                    let pgk = if *internal {
+                        internal_pgk
+                            .clone()
+                            .expect("internal PGK derived above when an internal spend exists")
+                    } else {
+                        external_pgk.clone()
+                    };
                     updater.update_spend_with(*index, |mut spend_updater| {
-                        spend_updater.set_proof_generation_key(pgk.clone())
+                        spend_updater.set_proof_generation_key(pgk)
                     })?;
                 }
                 Ok(())
@@ -222,7 +252,8 @@ pub async fn pczt_sign_inner(
                             Error::PcztSign(format!("Failed to sign Ironwood spend {index}: {e:?}"))
                         })?;
                 }
-                KeyRef::Sapling { index } => {
+                KeyRef::Sapling { index, .. } => {
+                    // The spend-authorizing key (ask) is shared across scopes, so one ask signs both.
                     signer
                         .sign_sapling(rand10::rng(), index, usk.sapling().expsk().ask())
                         .map_err(|e| {

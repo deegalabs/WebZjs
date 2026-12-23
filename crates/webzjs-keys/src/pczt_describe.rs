@@ -651,7 +651,6 @@ fn analyze(
 ) -> Result<Analysis, Error> {
     let ofvk = ufvk.orchard();
     let sdfvk = ufvk.sapling();
-    let sfvk = sdfvk.map(|dfvk| dfvk.fvk());
     let tfvk = ufvk.p2pkh();
 
     let mut outputs: Vec<PcztOutputSummary> = Vec::new();
@@ -741,9 +740,14 @@ fn analyze(
                 if let Err(sapling::pczt::VerifyError::InvalidValueCommitment) = spend.verify_cv() {
                     cv_mismatch = true;
                 }
-                // Attribute every Sapling spend by nullifier incl. value 0 (Sapling pads outputs, not spends, so a value-0 spend isn't padding).
-                let is_ours =
-                    sfvk.map(|fvk| spend.verify_nullifier(Some(fvk)).is_ok()) == Some(true);
+                // Ours if the nullifier verifies under our external or internal key
+                // (a change note uses the internal one).
+                let is_ours = sdfvk.map(|dfvk| {
+                    spend.verify_nullifier(Some(dfvk.fvk())).is_ok()
+                        || spend
+                            .verify_nullifier(Some(&dfvk.to_internal_fvk()))
+                            .is_ok()
+                }) == Some(true);
                 match spend.value().map(|v| v.inner()) {
                     None => {
                         value_missing = true;
