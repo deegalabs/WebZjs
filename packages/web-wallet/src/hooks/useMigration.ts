@@ -9,6 +9,10 @@ import { useInvokeSnap } from './snaps/useInvokeSnap';
 import { useWebZjsActions } from './useWebzjsActions';
 import useBalance from './useBalance';
 import { SnapState } from '../types/snap';
+import {
+  evaluateMigrationPreflight,
+  classifySweepStatus,
+} from '../utils/migrationPreflight';
 
 // Key for the txid of a broadcast-but-not-yet-committed migration sweep. Stored in both
 // IndexedDB (fast) and Snap state (durable — survives clearing browser site data).
@@ -151,19 +155,18 @@ export const useMigration = (): IUseMigration => {
             confirmations: number;
           }>;
           const entry = txs.find((t) => t.txid === txid);
-          if (entry) {
-            if (entry.status === 'Expired') {
-              // Clear the marker so "migrate again" starts fresh instead of
-              // resuming this dead transaction forever.
-              await clearPendingTxid();
-              throw new Error(
-                'The migration transaction expired before it was mined. Your ' +
-                  'funds are still in your legacy account — please migrate again.',
-              );
-            }
-            if (entry.status === 'Confirmed' || entry.confirmations >= 1) {
-              return;
-            }
+          const sweepState = classifySweepStatus(entry);
+          if (sweepState === 'expired') {
+            // Clear the marker so "migrate again" starts fresh instead of
+            // resuming this dead transaction forever.
+            await clearPendingTxid();
+            throw new Error(
+              'The migration transaction expired before it was mined. Your ' +
+                'funds are still in your legacy account — please migrate again.',
+            );
+          }
+          if (sweepState === 'mined') {
+            return;
           }
         } catch (e) {
           if (e instanceof Error && e.message.includes('expired')) throw e;
@@ -270,29 +273,15 @@ export const useMigration = (): IUseMigration => {
 
     // Pre-flight checks for a clear reason instead of a raw Rust error. The Rust sweep
     // also enforces these, but a readable message here avoids a confusing failure.
-    if (balanceLoading || isCached) {
-      setMigrationError(
-        'Still syncing. Wait for your balance to finish loading before migrating.',
-      );
-      return;
-    }
-    if (totalPending > 0) {
-      setMigrationError(
-        'You have funds still confirming. Wait until nothing is pending, then ' +
-          'migrate — otherwise those funds would be left behind.',
-      );
-      return;
-    }
-    if (unshieldedBalance > 0) {
-      setMigrationError(
-        'You have transparent (unshielded) funds. Shield them first from the ' +
-          'Account page, then migrate. The sweep moves shielded funds only, so ' +
-          'transparent balance would otherwise stay in the legacy account.',
-      );
-      return;
-    }
-    if (shieldedBalance <= 0) {
-      setMigrationError('There is no shielded balance to migrate.');
+    const preflight = evaluateMigrationPreflight({
+      balanceLoading,
+      isCached,
+      totalPending,
+      unshieldedBalance,
+      shieldedBalance,
+    });
+    if (!preflight.allowed) {
+      setMigrationError(preflight.error);
       return;
     }
 
@@ -327,8 +316,26 @@ export const useMigration = (): IUseMigration => {
       );
 
       setMigrationStatus(MigrationStatus.SENDING);
-      const txid = await state.webWallet.pczt_send(provedPczt);
+      const outcome = (await state.webWallet.pczt_send(provedPczt)) as {
+        status: string;
+        txid: string;
+        reason?: string;
+      };
       await flushDbToStore();
+      const txid = outcome.txid;
+
+      // Sweep is stored and may be on-chain even if broadcast errored: rebroadcast it (idempotent)
+      // rather than treat it as unsent; waitForSweepMined won't commit the switch unless it mines.
+      if (outcome.status === 'broadcast_failed') {
+        console.warn('Migration: sweep broadcast failed, tx may still be on-chain:', outcome.reason);
+        try {
+          await state.webWallet.rebroadcast_transaction(
+            new Uint8Array(Buffer.from(txid, 'hex')),
+          );
+        } catch (e) {
+          console.warn('Migration: rebroadcast attempt failed:', e);
+        }
+      }
 
       // Record the in-flight sweep BEFORE waiting, so a reload can resume it. The
       // switch is NOT committed yet — only after the sweep actually mines.

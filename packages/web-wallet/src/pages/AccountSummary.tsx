@@ -24,6 +24,30 @@ function AccountSummary() {
   const { fullResync } = useWebZjsActions();
   const invokeSnap = useInvokeSnap();
   const [exporting, setExporting] = useState(false);
+  const [rebroadcasting, setRebroadcasting] = useState<string | null>(null);
+  const [rebroadcastMsg, setRebroadcastMsg] = useState<string | null>(null);
+
+  // Resend a pending tx by txid. Idempotent — cannot create a second payment.
+  const handleRebroadcast = async (txid: string) => {
+    if (!state.webWallet) return;
+    setRebroadcasting(txid);
+    setRebroadcastMsg(null);
+    try {
+      const outcome = (await state.webWallet.rebroadcast_transaction(
+        new Uint8Array(Buffer.from(txid, 'hex')),
+      )) as { status: string; reason?: string };
+      setRebroadcastMsg(
+        outcome.status === 'sent'
+          ? 'Rebroadcast sent — waiting for confirmation.'
+          : `Rebroadcast did not confirm${outcome.reason ? `: ${outcome.reason}` : ''}. It may still mine; try again or wait.`,
+      );
+    } catch (e) {
+      console.error('Rebroadcast failed:', e);
+      setRebroadcastMsg('Rebroadcast failed. Please try again.');
+    } finally {
+      setRebroadcasting(null);
+    }
+  };
   const {
     migrateToPortable,
     finishSwitching,
@@ -134,10 +158,20 @@ function AccountSummary() {
             <div key={tx.txid} className="flex items-center gap-3">
               <span className="text-amber-600 text-lg">⏳</span>
               <span className="text-amber-800 font-medium">
-                {tx.tx_type} {zatsToZec(tx.value)} ZEC — waiting for confirmation
+                {tx.tx_type} {zatsToZec(tx.value)} ZEC — pending (may be on-chain)
               </span>
+              <button
+                onClick={() => handleRebroadcast(tx.txid)}
+                disabled={rebroadcasting === tx.txid}
+                className="ml-auto text-sm text-amber-700 underline disabled:opacity-50"
+              >
+                {rebroadcasting === tx.txid ? 'Rebroadcasting…' : 'Rebroadcast'}
+              </button>
             </div>
           ))}
+          {rebroadcastMsg && (
+            <div className="text-amber-800 text-sm">{rebroadcastMsg}</div>
+          )}
         </div>
       )}
       <BlockHeightCard
